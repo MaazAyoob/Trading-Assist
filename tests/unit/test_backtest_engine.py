@@ -1,5 +1,6 @@
 import sys
 import os
+from unittest.mock import AsyncMock, patch
 import pytest
 from httpx import AsyncClient, ASGITransport
 
@@ -33,41 +34,46 @@ async def test_backtest_api_endpoints():
     await init_db()
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as ac:
-        # 1. Trigger Backtest Run
-        payload = {
-            "symbol": "BTCUSDT",
-            "timeframe": "15m",
-            "candle_count": 100,
-            "warmup_bars": 40,
-            "horizons": [1, 3, 5],
-        }
-        res_post = await ac.post("/api/v1/backtesting/run", json=payload)
-        assert res_post.status_code == 200
-        run_data = res_post.json()
-        run_id = run_data["run_id"]
-        assert run_data["status"] == "COMPLETED"
-        assert "metrics" in run_data
-        assert "integrity_report" in run_data
+    mock_candles = create_clear_bullish_swings(15)
+    with patch(
+        "app.data.binance.BinanceMarketDataProvider.get_historical_klines",
+        new=AsyncMock(return_value=mock_candles),
+    ):
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            # 1. Trigger Backtest Run
+            payload = {
+                "symbol": "BTCUSDT",
+                "timeframe": "15m",
+                "candle_count": 100,
+                "warmup_bars": 40,
+                "horizons": [1, 3, 5],
+            }
+            res_post = await ac.post("/api/v1/backtesting/run", json=payload)
+            assert res_post.status_code == 200
+            run_data = res_post.json()
+            run_id = run_data["run_id"]
+            assert run_data["status"] == "COMPLETED"
+            assert "metrics" in run_data
+            assert "integrity_report" in run_data
 
-        # 2. List Runs
-        res_list = await ac.get("/api/v1/backtesting/runs?symbol=BTCUSDT")
-        assert res_list.status_code == 200
-        runs = res_list.json()
-        assert len(runs) >= 1
-        assert any(r["run_id"] == run_id for r in runs)
+            # 2. List Runs
+            res_list = await ac.get("/api/v1/backtesting/runs?symbol=BTCUSDT")
+            assert res_list.status_code == 200
+            runs = res_list.json()
+            assert len(runs) >= 1
+            assert any(r["run_id"] == run_id for r in runs)
 
-        # 3. Get Single Run
-        res_get = await ac.get(f"/api/v1/backtesting/runs/{run_id}")
-        assert res_get.status_code == 200
-        assert res_get.json()["run_id"] == run_id
+            # 3. Get Single Run
+            res_get = await ac.get(f"/api/v1/backtesting/runs/{run_id}")
+            assert res_get.status_code == 200
+            assert res_get.json()["run_id"] == run_id
 
-        # 4. Get Metrics
-        res_metrics = await ac.get(f"/api/v1/backtesting/runs/{run_id}/metrics")
-        assert res_metrics.status_code == 200
-        assert "horizon_metrics" in res_metrics.json()
+            # 4. Get Metrics
+            res_metrics = await ac.get(f"/api/v1/backtesting/runs/{run_id}/metrics")
+            assert res_metrics.status_code == 200
+            assert "horizon_metrics" in res_metrics.json()
 
-        # 5. Get Signals
-        res_signals = await ac.get(f"/api/v1/backtesting/runs/{run_id}/signals")
-        assert res_signals.status_code == 200
-        assert isinstance(res_signals.json(), list)
+            # 5. Get Signals
+            res_signals = await ac.get(f"/api/v1/backtesting/runs/{run_id}/signals")
+            assert res_signals.status_code == 200
+            assert isinstance(res_signals.json(), list)
