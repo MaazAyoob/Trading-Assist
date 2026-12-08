@@ -1,5 +1,6 @@
 # Trading-Assist
 
+[![CI](https://github.com/MaazAyoob/Trading-Assist/actions/workflows/ci.yml/badge.svg)](https://github.com/MaazAyoob/Trading-Assist/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688.svg)](https://fastapi.tiangolo.com/)
@@ -298,7 +299,7 @@ Start the backend and frontend in separate terminals:
 
 ```bash
 cd backend
-..\backend\.venv\Scripts\uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+.venv\Scripts\uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 # On Linux/macOS:
 # .venv/bin/uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
