@@ -1,21 +1,21 @@
 {
-  "BTCUSDT_15m_1704067200000_1767226499999_0c65f8e3": {
-    "dataset_id": "BTCUSDT_15m_1704067200000_1767226499999_0c65f8e3",
+  "BTCUSDT_15m_1787132700000_1787582699999_d02351a2": {
+    "dataset_id": "BTCUSDT_15m_1787132700000_1787582699999_d02351a2",
     "symbol": "BTCUSDT",
     "timeframe": "15m",
-    "start_timestamp": 1704067200000,
-    "end_timestamp": 1767226499999,
-    "candle_count": 70177,
+    "start_timestamp": 1787132700000,
+    "end_timestamp": 1787582699999,
+    "candle_count": 500,
     "gap_count": 0,
     "duplicate_count": 0,
     "invalid_count": 0,
     "dataset_version": "v1.0",
     "gaps": [],
-    "sha256_hash": "0c65f8e364cb1b4cc21c821c9a2a5f2977ae189d370d9e4eb7e6da31be850b6c",
-    "quality_status": "WARNING",
-    "download_timestamp": 1787584079869,
+    "sha256_hash": "d02351a2ed78678f443f6899ef057c3bf1fcd8d2f41f8e5d350bda1e965dde33",
+    "quality_status": "HEALTHY",
+    "download_timestamp": 1787582215739,
     "source": "BINANCE_PUBLIC_REST",
-    "raw_filepath": "data/raw\\BTCUSDT_15m_1704067200000_1767225600000.json",
-    "processed_filepath": "C:\\Users\\Avita\\Desktop\\Programming\\big bnglore client\\Trading Bot\\backend\\data\\processed\\BTCUSDT_15m_1704067200000_1767226499999_0c65f8e3.json"
+    "raw_filepath": "data/raw/BTCUSDT_15m_1787132214679_1787582214679.json",
+    "processed_filepath": "data/processed/BTCUSDT_15m_1787132700000_1787582699999_d02351a2.json"
   }
 }

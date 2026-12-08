@@ -1,0 +1,69 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+.Python
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+.venv/
+venv/
+env/
+.uv-cache/
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+frontend/.env
+frontend/.env.local
+frontend/.env.*.local
+*.pem
+*.key
+
+# Local Databases & Logs
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+logs/
+*.log
+
+# Runtime & Generated Research Artifacts
+data/manifest.json
+data/raw/
+data/processed/
+data/runs/
+data/shadow/sessions/
+backend/data/shadow/sessions/
+
+# Large Historical Datasets & Backtest Dumps (regenerated via CLI/API)
+backend/data/raw/BTCUSDT_15m_1704067200000_1767225600000.json
+backend/data/processed/BTCUSDT_15m_1704067200000_1767226499999_0c65f8e3.json
+backend/data/runs/run_BTCUSDT_15m_1787588425_af330e.json
+
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/dist-ssr/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# IDE & OS
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
