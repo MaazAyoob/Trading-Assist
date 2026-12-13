@@ -113,7 +113,7 @@ def stop_shadow_session(session_id: str):
 @router.get("/sessions/{session_id}", response_model=ShadowSession)
 def get_shadow_session_detail(session_id: str):
     """Returns metadata and candidate metrics for a specific session."""
-    sess = ShadowRegistry.load_session(session_id)
+    sess = ShadowRegistry.get_session_readonly(session_id)
     if not sess:
         raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
     return sess
@@ -135,7 +135,7 @@ def get_session_signals(
 @router.get("/sessions/{session_id}/metrics", response_model=Dict[str, CandidateLiveMetrics])
 def get_session_metrics(session_id: str):
     """Returns live aggregated statistical metrics for Baseline, A2, and E2."""
-    sess = ShadowRegistry.load_session(session_id)
+    sess = ShadowRegistry.get_session_readonly(session_id)
     if not sess:
         raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
     return sess.candidates_metrics
@@ -144,7 +144,7 @@ def get_session_metrics(session_id: str):
 @router.get("/sessions/{session_id}/drift", response_model=Dict[str, List[DriftMetricComparison]])
 def get_session_drift(session_id: str):
     """Returns observational drift metrics comparing live behavior to Phase 8 historical expectations."""
-    sess = ShadowRegistry.load_session(session_id)
+    sess = ShadowRegistry.get_session_readonly(session_id)
     if not sess:
         raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
 

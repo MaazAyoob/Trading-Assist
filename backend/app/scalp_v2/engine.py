@@ -26,35 +26,73 @@ from app.scalp_v2.signals import evaluate_scalp_v2_signal
 from app.scalp_v2.trade_plan import generate_scalp_v2_trade_plan
 
 
+class ScalpV2EngineState:
+    """
+    Isolated mutable state container for SCALP_STRATEGY_V2 evaluations.
+    Separates live API tracking from historical evaluation, diagnostics, and comparisons.
+    """
+
+    def __init__(self) -> None:
+        self.history_buffers: Dict[str, deque] = {}
+        self.last_confirmed_signals: Dict[str, ScalpV2Signal] = {}
+        self.candles_since_signal: Dict[str, int] = {}
+        self.stats_counters: Dict[str, Dict] = {}
+
+    def get_history_buffer(self, symbol: str) -> deque:
+        if symbol not in self.history_buffers:
+            self.history_buffers[symbol] = deque(maxlen=MAX_HISTORY_BUFFER_SIZE)
+        return self.history_buffers[symbol]
+
+    def clone_symbol_readonly(self, symbol: str) -> "ScalpV2EngineState":
+        """Create an isolated shallow copy of symbol state for read-only comparisons."""
+        cloned = ScalpV2EngineState()
+        if symbol in self.history_buffers:
+            cloned.history_buffers[symbol] = deque(self.history_buffers[symbol], maxlen=MAX_HISTORY_BUFFER_SIZE)
+        if symbol in self.last_confirmed_signals:
+            cloned.last_confirmed_signals[symbol] = self.last_confirmed_signals[symbol]
+        if symbol in self.candles_since_signal:
+            cloned.candles_since_signal[symbol] = self.candles_since_signal[symbol]
+        return cloned
+
+    def reset(self, symbol: Optional[str] = None) -> None:
+        if symbol:
+            self.history_buffers.pop(symbol, None)
+            self.last_confirmed_signals.pop(symbol, None)
+            self.candles_since_signal.pop(symbol, None)
+            self.stats_counters.pop(symbol, None)
+        else:
+            self.history_buffers.clear()
+            self.last_confirmed_signals.clear()
+            self.candles_since_signal.clear()
+            self.stats_counters.clear()
+
+
+_LIVE_DEFAULT_STATE = ScalpV2EngineState()
+
+
 class ScalpV2StrategyEngine:
     """
     Independent engine for SCALP_STRATEGY_V2.
     """
-    # In-memory history buffer (per symbol)
-    _history_buffers: Dict[str, deque] = {}
-    _last_confirmed_signals: Dict[str, ScalpV2Signal] = {}
-    _candles_since_signal: Dict[str, int] = {}
-    _stats_counters: Dict[str, Dict] = {}
+    # Live class-level aliases backed by _LIVE_DEFAULT_STATE for backward compatibility
+    _history_buffers: Dict[str, deque] = _LIVE_DEFAULT_STATE.history_buffers
+    _last_confirmed_signals: Dict[str, ScalpV2Signal] = _LIVE_DEFAULT_STATE.last_confirmed_signals
+    _candles_since_signal: Dict[str, int] = _LIVE_DEFAULT_STATE.candles_since_signal
+    _stats_counters: Dict[str, Dict] = _LIVE_DEFAULT_STATE.stats_counters
 
     @classmethod
     def _get_history_buffer(cls, symbol: str) -> deque:
-        if symbol not in cls._history_buffers:
-            cls._history_buffers[symbol] = deque(maxlen=MAX_HISTORY_BUFFER_SIZE)
-        return cls._history_buffers[symbol]
+        return _LIVE_DEFAULT_STATE.get_history_buffer(symbol)
+
+    @classmethod
+    def clone_live_state_for_symbol(cls, symbol: str) -> ScalpV2EngineState:
+        """Return an isolated state snapshot so read-only comparisons cannot mutate live history."""
+        return _LIVE_DEFAULT_STATE.clone_symbol_readonly(symbol)
 
     @classmethod
     def reset_state(cls, symbol: Optional[str] = None) -> None:
-        """Reset state (useful for unit tests and deterministic isolation)."""
-        if symbol:
-            cls._history_buffers.pop(symbol, None)
-            cls._last_confirmed_signals.pop(symbol, None)
-            cls._candles_since_signal.pop(symbol, None)
-            cls._stats_counters.pop(symbol, None)
-        else:
-            cls._history_buffers.clear()
-            cls._last_confirmed_signals.clear()
-            cls._candles_since_signal.clear()
-            cls._stats_counters.clear()
+        """Reset live state (useful for unit tests and explicit live resets)."""
+        _LIVE_DEFAULT_STATE.reset(symbol)
 
     @classmethod
     def evaluate(
@@ -64,6 +102,7 @@ class ScalpV2StrategyEngine:
         candles_15m: Optional[List[Candle]] = None,
         symbol: str = "BTCUSDT",
         is_preview: bool = False,
+        state: Optional[ScalpV2EngineState] = None,
     ) -> ScalpV2Signal:
         """
         Evaluate candle data and produce a deterministic ScalpV2Signal.
@@ -127,19 +166,20 @@ class ScalpV2StrategyEngine:
             is_preview=is_preview,
         )
 
+        active_state = state if state is not None else _LIVE_DEFAULT_STATE
         direction = raw_direction
 
         # ── 4. Apply Duplicate Protection & Cooldown (Confirmed only) ─────────
-        if not is_preview and symbol in cls._last_confirmed_signals:
-            last_sig = cls._last_confirmed_signals[symbol]
+        if not is_preview and symbol in active_state.last_confirmed_signals:
+            last_sig = active_state.last_confirmed_signals[symbol]
             current_ts = eval_1m[-1].timestamp
             last_ts = last_sig.candle_timestamp
 
             # Count candles if on a new candle
             if current_ts > last_ts:
-                cls._candles_since_signal[symbol] = cls._candles_since_signal.get(symbol, 0) + 1
+                active_state.candles_since_signal[symbol] = active_state.candles_since_signal.get(symbol, 0) + 1
             
-            candles_passed = cls._candles_since_signal.get(symbol, 0)
+            candles_passed = active_state.candles_since_signal.get(symbol, 0)
 
             # If same direction & same setup within cooldown window, convert to WATCH to avoid duplicate spam
             if (
@@ -191,9 +231,9 @@ class ScalpV2StrategyEngine:
         # ── 6. Record Confirmed Signal into History Buffer ────────────────────
         if not is_preview:
             # Check if this is a newly closed candle
-            prev_sig = cls._last_confirmed_signals.get(symbol)
+            prev_sig = active_state.last_confirmed_signals.get(symbol)
             if prev_sig is None or prev_sig.candle_timestamp != signal.candle_timestamp:
-                history_buf = cls._get_history_buffer(symbol)
+                history_buf = active_state.get_history_buffer(symbol)
                 history_item = ScalpV2HistoryItem(
                     timestamp=signal.candle_timestamp,
                     direction=signal.direction,
@@ -209,9 +249,9 @@ class ScalpV2StrategyEngine:
                 history_buf.append(history_item)
 
                 if signal.direction in (ScalpV2Direction.BUY, ScalpV2Direction.SELL):
-                    cls._candles_since_signal[symbol] = 0
+                    active_state.candles_since_signal[symbol] = 0
 
-            cls._last_confirmed_signals[symbol] = signal
+            active_state.last_confirmed_signals[symbol] = signal
 
         return signal
 

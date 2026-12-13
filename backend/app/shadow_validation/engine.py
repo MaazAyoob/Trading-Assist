@@ -34,9 +34,26 @@ class ShadowValidationEngine:
     Real-time shadow evaluator. Generates immutable signal snapshots for Baseline, A2, and E2.
     """
 
-    def __init__(self, session_id: str):
+    def __init__(
+        self,
+        session_id: str,
+        symbol: str = "BTCUSDT",
+        timeframe: str = "15m",
+        existing_signals: Optional[List[ShadowSignal]] = None,
+    ):
         self.session_id = session_id
+        self.symbol = symbol.upper()
+        self.timeframe = timeframe
         self.processed_signal_keys: Set[str] = set()
+        if existing_signals:
+            self.hydrate_processed_keys(existing_signals)
+
+    def hydrate_processed_keys(self, signals: List[ShadowSignal]) -> None:
+        """Seed deduplication keys from previously persisted session signals."""
+        for sig in signals:
+            self.processed_signal_keys.add(
+                f"{sig.candidate_id}:{sig.symbol.upper()}:{sig.timeframe}:{sig.candle_close_time}"
+            )
 
     def process_closed_candle(
         self,
@@ -44,6 +61,7 @@ class ShadowValidationEngine:
         quality: MarketDataQuality,
         session_config_hashes: Dict[str, str],
         received_timestamp: Optional[int] = None,
+        candle_index_override: Optional[int] = None,
     ) -> List[ShadowSignal]:
         """
         Evaluates the latest confirmed CLOSED candle strictly using causal history (candles <= T).
@@ -95,11 +113,15 @@ class ShadowValidationEngine:
         rvol_arr = compute_relative_volume(volumes, 20)
         obv_arr = compute_obv(closes, volumes)
 
+        eff_symbol = (quality.symbol or self.symbol or "BTCUSDT").upper()
+        eff_tf = quality.timeframe or self.timeframe or "15m"
+        candle_idx = candle_index_override if candle_index_override is not None else (n - 1)
+
         vsma = float(vol_sma_arr[-1]) if not np.isnan(vol_sma_arr[-1]) and vol_sma_arr[-1] > 0 else float(cur_candle.volume or 1.0)
 
         indicators = IndicatorSnapshot(
-            symbol=cur_candle.symbol if hasattr(cur_candle, "symbol") else "BTCUSDT",
-            timeframe="15m",
+            symbol=eff_symbol,
+            timeframe=eff_tf,
             timestamp=cur_close_time,
             is_confirmed=True,
             trend=TrendIndicators(
@@ -176,7 +198,7 @@ class ShadowValidationEngine:
         sup_zones, res_zones = cluster_support_resistance_zones([cur_candle], recent_swings, cur_atr, cfg_struct)
 
         structure = MarketStructureSnapshot(
-            symbol="BTCUSDT", timeframe="15m", timestamp=cur_close_time,
+            symbol=eff_symbol, timeframe=eff_tf, timestamp=cur_close_time,
             is_confirmed=True, structure_direction=struct_dir,
             active_structural_high=confirmed_shs[-1] if confirmed_shs else None,
             active_structural_low=confirmed_sls[-1] if confirmed_sls else None,
@@ -214,18 +236,24 @@ class ShadowValidationEngine:
         t_recv = received_timestamp or now_ms
         latency_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
 
-        # --- CANDIDATE 1: BASELINE (Phase 5) ---
-        base_key = f"BASELINE:BTCUSDT:15m:{cur_close_time}"
-        if base_key not in self.processed_signal_keys:
-            self.processed_signal_keys.add(base_key)
+        def _make_shadow_signal(
+            candidate_id: str,
+            signal_prefix: str,
+            engine_version: str,
+            config_hash_key: str,
+        ) -> Optional[ShadowSignal]:
+            dedup_key = f"{candidate_id}:{eff_symbol}:{eff_tf}:{cur_close_time}"
+            if dedup_key in self.processed_signal_keys:
+                return None
+            self.processed_signal_keys.add(dedup_key)
             init_outcomes = {h: HorizonOutcome(horizon=h, status=HorizonStatusEnum.PENDING) for h in HORIZONS}
-            generated_signals.append(ShadowSignal(
-                signal_id=f"SHADOW_BASELINE_{cur_close_time}",
+            return ShadowSignal(
+                signal_id=f"{signal_prefix}_{cur_close_time}",
                 session_id=self.session_id,
-                candidate_id="BASELINE",
-                symbol="BTCUSDT",
-                timeframe="15m",
-                candle_index=n - 1,
+                candidate_id=candidate_id,
+                symbol=eff_symbol,
+                timeframe=eff_tf,
+                candle_index=candle_idx,
                 candle_open_time=cur_open_time,
                 candle_close_time=cur_close_time,
                 entry_reference_price=close_p,
@@ -247,96 +275,29 @@ class ShadowValidationEngine:
                 ema21_distance_atr=ema21_dist_atr,
                 atr=cur_atr,
                 data_quality_status=quality.status.value,
-                engine_version="0.5.0",
-                strategy_config_hash=session_config_hashes.get("phase5_signal_engine_hash", ""),
+                engine_version=engine_version,
+                strategy_config_hash=session_config_hashes.get(config_hash_key, ""),
                 causal_timestamp=cur_close_time,
                 received_at_timestamp=t_recv,
                 processing_latency_ms=latency_ms,
                 outcomes=init_outcomes,
-            ))
+            )
+
+        # --- CANDIDATE 1: BASELINE (Phase 5) ---
+        base_sig = _make_shadow_signal("BASELINE", "SHADOW_BASELINE", "0.5.0", "phase5_signal_engine_hash")
+        if base_sig is not None:
+            generated_signals.append(base_sig)
 
         # --- CANDIDATE 2: EXP_A2_PULLBACK_VWAP ---
         if PullbackResearchFilter.evaluate(cur_candle, indicators, sig.direction, "VWAP", 0.75):
-            a2_key = f"EXP_A2_PULLBACK_VWAP:BTCUSDT:15m:{cur_close_time}"
-            if a2_key not in self.processed_signal_keys:
-                self.processed_signal_keys.add(a2_key)
-                init_outcomes = {h: HorizonOutcome(horizon=h, status=HorizonStatusEnum.PENDING) for h in HORIZONS}
-                generated_signals.append(ShadowSignal(
-                    signal_id=f"SHADOW_EXP_A2_{cur_close_time}",
-                    session_id=self.session_id,
-                    candidate_id="EXP_A2_PULLBACK_VWAP",
-                    symbol="BTCUSDT",
-                    timeframe="15m",
-                    candle_index=n - 1,
-                    candle_open_time=cur_open_time,
-                    candle_close_time=cur_close_time,
-                    entry_reference_price=close_p,
-                    direction=sig.direction.value,
-                    signal_score=sig.score,
-                    signal_strength=sig.strength.value,
-                    regime=regime.overall_regime.value if hasattr(regime.overall_regime, "value") else str(regime.overall_regime),
-                    structure_state=structure.structure_direction,
-                    volatility_state=regime.volatility_state.value if hasattr(regime.volatility_state, "value") else str(regime.volatility_state),
-                    trend_score=sig.evidence_groups["TREND"].score,
-                    momentum_score=sig.evidence_groups["MOMENTUM"].score,
-                    structure_score=sig.evidence_groups["STRUCTURE"].score,
-                    volume_score=sig.evidence_groups["VOLUME"].score,
-                    volatility_score=sig.evidence_groups.get("VOLATILITY", sig.evidence_groups["TREND"]).score,
-                    regime_score=sig.evidence_groups.get("REGIME", sig.evidence_groups["TREND"]).score,
-                    vwap_price=cur_vwap,
-                    vwap_distance_atr=vwap_dist_atr,
-                    ema21_price=cur_ema21,
-                    ema21_distance_atr=ema21_dist_atr,
-                    atr=cur_atr,
-                    data_quality_status=quality.status.value,
-                    engine_version="0.8.0-research",
-                    strategy_config_hash=session_config_hashes.get("candidate_a2_config_hash", ""),
-                    causal_timestamp=cur_close_time,
-                    received_at_timestamp=t_recv,
-                    processing_latency_ms=latency_ms,
-                    outcomes=init_outcomes,
-                ))
+            a2_sig = _make_shadow_signal("EXP_A2_PULLBACK_VWAP", "SHADOW_EXP_A2", "0.8.0-research", "candidate_a2_config_hash")
+            if a2_sig is not None:
+                generated_signals.append(a2_sig)
 
         # --- CANDIDATE 3: EXP_E2_EXTENSION_VWAP ---
         if ExtensionResearchFilter.evaluate(cur_candle, indicators, "VWAP_DISTANCE_ATR", 1.75):
-            e2_key = f"EXP_E2_EXTENSION_VWAP:BTCUSDT:15m:{cur_close_time}"
-            if e2_key not in self.processed_signal_keys:
-                self.processed_signal_keys.add(e2_key)
-                init_outcomes = {h: HorizonOutcome(horizon=h, status=HorizonStatusEnum.PENDING) for h in HORIZONS}
-                generated_signals.append(ShadowSignal(
-                    signal_id=f"SHADOW_EXP_E2_{cur_close_time}",
-                    session_id=self.session_id,
-                    candidate_id="EXP_E2_EXTENSION_VWAP",
-                    symbol="BTCUSDT",
-                    timeframe="15m",
-                    candle_index=n - 1,
-                    candle_open_time=cur_open_time,
-                    candle_close_time=cur_close_time,
-                    entry_reference_price=close_p,
-                    direction=sig.direction.value,
-                    signal_score=sig.score,
-                    signal_strength=sig.strength.value,
-                    regime=regime.overall_regime.value if hasattr(regime.overall_regime, "value") else str(regime.overall_regime),
-                    structure_state=structure.structure_direction,
-                    volatility_state=regime.volatility_state.value if hasattr(regime.volatility_state, "value") else str(regime.volatility_state),
-                    trend_score=sig.evidence_groups["TREND"].score,
-                    momentum_score=sig.evidence_groups["MOMENTUM"].score,
-                    structure_score=sig.evidence_groups["STRUCTURE"].score,
-                    volume_score=sig.evidence_groups["VOLUME"].score,
-                    volatility_score=sig.evidence_groups.get("VOLATILITY", sig.evidence_groups["TREND"]).score,
-                    regime_score=sig.evidence_groups.get("REGIME", sig.evidence_groups["TREND"]).score,
-                    vwap_price=cur_vwap,
-                    vwap_distance_atr=vwap_dist_atr,
-                    ema21_price=cur_ema21,
-                    ema21_distance_atr=ema21_dist_atr,
-                    atr=cur_atr,
-                    data_quality_status=quality.status.value,
-                    engine_version="0.8.0-research",
-                    strategy_config_hash=session_config_hashes.get("candidate_e2_config_hash", ""),
-                    causal_timestamp=cur_close_time,
-                    received_at_timestamp=t_recv,
-                    processing_latency_ms=latency_ms,
-                    outcomes=init_outcomes,
-                ))
+            e2_sig = _make_shadow_signal("EXP_E2_EXTENSION_VWAP", "SHADOW_EXP_E2", "0.8.0-research", "candidate_e2_config_hash")
+            if e2_sig is not None:
+                generated_signals.append(e2_sig)
 
         return generated_signals

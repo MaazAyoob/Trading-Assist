@@ -1,5 +1,6 @@
 from enum import Enum
-from typing import List, Optional
+import time
+from typing import List, Optional, Tuple
 from pydantic import BaseModel, Field
 
 
@@ -35,6 +36,19 @@ class Candle(BaseModel):
     trades_count: Optional[int] = Field(None, description="Number of trades")
     is_closed: bool = Field(True, description="Whether this candle interval is finalized/closed")
     state: CandleStateEnum = Field(CandleStateEnum.CLOSED, description="Candle lifecycle state: OPEN, UPDATING, or CLOSED")
+
+
+def resolve_candle_closure(
+    close_time_ms: Optional[int],
+    reference_time_ms: Optional[int] = None,
+) -> Tuple[bool, CandleStateEnum]:
+    """Determines whether a candle is closed using close_time vs reference exchange/UTC time."""
+    if close_time_ms is None:
+        return True, CandleStateEnum.CLOSED
+    ref_ms = reference_time_ms if reference_time_ms is not None else int(time.time() * 1000)
+    if close_time_ms <= ref_ms:
+        return True, CandleStateEnum.CLOSED
+    return False, CandleStateEnum.UPDATING
 
 
 class Ticker(BaseModel):

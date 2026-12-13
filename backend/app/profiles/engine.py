@@ -13,6 +13,8 @@ from app.profiles.models import (
 )
 from app.profiles.context import MultiTimeframeContextBuilder
 from app.profiles.validation import ProfileValidator
+from app.regime.models import DirectionEnum
+from app.signals.models import SignalDirectionEnum
 from app.trade_decision.engine import TradeDecisionEngine
 from app.trade_decision.models import TradeDecisionEnum
 
@@ -111,17 +113,23 @@ class TradingProfileEngine:
             ctx_regime = mtf_context.context_regimes.get(ctx_tf)
             
             if ctx_sig and ctx_regime:
-                # Directional check: if trade plan is BUY, higher timeframe should not be strongly opposing
+                # Directional check: if trade plan is BUY/SELL, higher timeframe should not be opposing
                 if trade_plan.decision == TradeDecisionEnum.BUY:
-                    aligned = ctx_sig.direction != "BEARISH"
+                    aligned = (
+                        ctx_sig.direction != SignalDirectionEnum.SHORT_SETUP
+                        and ctx_regime.direction != DirectionEnum.BEARISH
+                    )
                 elif trade_plan.decision == TradeDecisionEnum.SELL:
-                    aligned = ctx_sig.direction != "BULLISH"
+                    aligned = (
+                        ctx_sig.direction != SignalDirectionEnum.LONG_SETUP
+                        and ctx_regime.direction != DirectionEnum.BULLISH
+                    )
                 else:
                     aligned = True
                 context_confirmed[ctx_tf] = aligned
                 if not aligned:
                     is_context_aligned = False
-                    reasons.append(f"Context conflict on {ctx_tf}: direction opposes setup")
+                    reasons.append(f"Context conflict on {ctx_tf}: signal={ctx_sig.direction.value}, regime={ctx_regime.direction.value} opposes {trade_plan.decision.value} setup")
             else:
                 context_confirmed[ctx_tf] = False
                 reasons.append(f"Missing confirmed context data for {ctx_tf}")

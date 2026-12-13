@@ -8,7 +8,7 @@ import json
 import hashlib
 import time
 from typing import List, Tuple, Optional, Dict, Any
-from app.data.schema import Candle, CandleStateEnum
+from app.data.schema import Candle, CandleStateEnum, resolve_candle_closure
 from app.data.quality import MarketDataQualityValidator
 from app.backtesting.models import DatasetMetadata
 from app.core.timeframes import SUPPORTED_TIMEFRAMES
@@ -39,12 +39,20 @@ class DatasetManager:
             hasher.update(record.encode("utf-8"))
         return hasher.hexdigest()
 
-    def parse_binance_raw_klines(self, raw_klines: List[List[Any]]) -> List[Candle]:
+    def parse_binance_raw_klines(
+        self,
+        raw_klines: List[List[Any]],
+        reference_timestamp_ms: Optional[int] = None,
+    ) -> List[Candle]:
         """
-        Parses Binance raw kline arrays into strictly confirmed CLOSED Candle domain objects.
+        Parses Binance raw kline arrays into Candle domain objects, classifying
+        each candle's closure state using close_time against reference_timestamp_ms
+        (or current UTC time when omitted).
         """
         candles: List[Candle] = []
         for k in raw_klines:
+            close_time_ms = int(k[6]) if len(k) > 6 and k[6] is not None else None
+            is_closed, candle_state = resolve_candle_closure(close_time_ms, reference_timestamp_ms)
             candles.append(
                 Candle(
                     timestamp=int(k[0]),
@@ -53,11 +61,11 @@ class DatasetManager:
                     low=float(k[3]),
                     close=float(k[4]),
                     volume=float(k[5]),
-                    close_time=int(k[6]),
+                    close_time=close_time_ms,
                     quote_volume=float(k[7]) if len(k) > 7 else None,
                     trades_count=int(k[8]) if len(k) > 8 else None,
-                    is_closed=True,
-                    state=CandleStateEnum.CLOSED,
+                    is_closed=is_closed,
+                    state=candle_state,
                 )
             )
         return candles
@@ -73,8 +81,9 @@ class DatasetManager:
         symbol = data["symbol"]
         timeframe = data["timeframe"]
         raw_klines = data.get("klines", [])
+        exchange_ref_ms = data.get("exchange_time_ms")
 
-        candles = self.parse_binance_raw_klines(raw_klines)
+        candles = self.parse_binance_raw_klines(raw_klines, reference_timestamp_ms=exchange_ref_ms)
         _, quality = MarketDataQualityValidator.validate_dataset(candles, timeframe=timeframe, symbol=symbol)
 
         sha256 = self.compute_dataset_hash(candles)

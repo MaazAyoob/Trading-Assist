@@ -11,7 +11,7 @@ import time
 from app.data.schema import Candle
 from app.scalp.engine import ScalpStrategyEngine as ScalpV1Engine
 from app.scalp.models import ScalpDirection as ScalpV1Direction
-from app.scalp_v2.engine import ScalpV2StrategyEngine
+from app.scalp_v2.engine import ScalpV2StrategyEngine, ScalpV2EngineState
 from app.scalp_v2.models import ScalpV2Direction, ScalpV2SetupType
 
 
@@ -108,6 +108,29 @@ class EvaluatedSignalOutcome:
         self.horizon_outcomes: Dict[int, str] = {}
 
 
+def slice_causal_context_candles(
+    candles: Optional[List[Candle]],
+    cutoff_close_ts: int,
+    interval_ms: int,
+    max_bars: int,
+) -> Optional[List[Candle]]:
+    """
+    Slice closed higher-timeframe candles strictly completed at or before `cutoff_close_ts`.
+    Prevents open/forming 5m/15m candles from leaking future close values into 1m replay.
+    """
+    if not candles:
+        return None
+    closed = [
+        c
+        for c in candles
+        if c.is_closed
+        and (c.close_time if c.close_time is not None else (c.timestamp + interval_ms - 1)) <= cutoff_close_ts
+    ]
+    if not closed:
+        return None
+    return closed[-max_bars:] if len(closed) > max_bars else closed
+
+
 def evaluate_signal_against_future_candles(
     signal: EvaluatedSignalOutcome,
     future_candles: List[Candle],
@@ -189,8 +212,8 @@ def run_scalp_v2_historical_evaluation(
             calculation_timestamp=int(time.time() * 1000),
         )
 
-    # Reset engine state for clean sequential reproducibility
-    ScalpV2StrategyEngine.reset_state(symbol)
+    # Isolated per-run state so historical evaluation never mutates live V2 history/stats
+    eval_state = ScalpV2EngineState()
 
     horizons = [1, 3, 5, 10, 20]
     evaluated_signals: List[EvaluatedSignalOutcome] = []
@@ -205,31 +228,31 @@ def run_scalp_v2_historical_evaluation(
     total_candles = len(candles_1m)
 
     for i in range(start_idx, total_candles):
-        window_1m = candles_1m[max(0, i - 100):i]
-        curr_ts = window_1m[-1].timestamp
+        window_1m = candles_1m[max(0, i - 1440):i]
+        curr_candle = window_1m[-1]
+        curr_ts = curr_candle.timestamp
+        curr_close_ts = (
+            curr_candle.close_time if curr_candle.close_time is not None else (curr_ts + 59_999)
+        )
 
-        window_5m = [c for c in (candles_5m or []) if c.timestamp <= curr_ts]
-        if len(window_5m) > 30:
-            window_5m = window_5m[-30:]
-
-        window_15m = [c for c in (candles_15m or []) if c.timestamp <= curr_ts]
-        if len(window_15m) > 30:
-            window_15m = window_15m[-30:]
+        window_5m = slice_causal_context_candles(candles_5m, curr_close_ts, 300_000, max_bars=100)
+        window_15m = slice_causal_context_candles(candles_15m, curr_close_ts, 900_000, max_bars=60)
 
         # ── 1. Evaluate V2 ───────────────────────────────────────────────────
         sig_v2 = ScalpV2StrategyEngine.evaluate(
             candles_1m=window_1m,
-            candles_5m=window_5m if window_5m else None,
-            candles_15m=window_15m if window_15m else None,
+            candles_5m=window_5m,
+            candles_15m=window_15m,
             symbol=symbol,
             is_preview=False,
+            state=eval_state,
         )
 
         # ── 2. Evaluate V1 (strictly for objective frequency comparison) ─────
         sig_v1 = ScalpV1Engine.evaluate(
             candles_1m=window_1m,
-            candles_5m=window_5m if window_5m else None,
-            candles_15m=window_15m if window_15m else None,
+            candles_5m=window_5m,
+            candles_15m=window_15m,
             symbol=symbol,
             is_preview=False,
         )

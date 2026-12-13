@@ -231,13 +231,15 @@ async def compare_scalp_strategies(
         is_preview=False,
     )
 
-    # Evaluate V2
+    # Evaluate V2 using an isolated snapshot of live cooldown state so /compare never mutates live history/stats
+    compare_state = ScalpV2StrategyEngine.clone_live_state_for_symbol(symbol)
     v2_sig = ScalpV2StrategyEngine.evaluate(
         candles_1m=candles_1m,
         candles_5m=candles_5m,
         candles_15m=candles_15m,
         symbol=symbol,
         is_preview=False,
+        state=compare_state,
     )
 
     v2_stats = ScalpV2StrategyEngine.get_stats(symbol=symbol)

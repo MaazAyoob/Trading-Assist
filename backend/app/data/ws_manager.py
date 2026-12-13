@@ -94,6 +94,7 @@ class ResilientBinanceWebSocketManager:
         self._latest_realtime_decisions: Dict[str, TradePlan] = {}
         self._connection_states: Dict[str, MarketConnectionStatus] = {}
         self._last_event_times: Dict[str, int] = {}
+        self._shadow_engines: Dict[str, ShadowValidationEngine] = {}
 
     def get_status(self, symbol: str, timeframe: str) -> MarketConnectionStatus:
         key = f"{symbol.upper()}@{timeframe}"
@@ -321,29 +322,47 @@ class ResilientBinanceWebSocketManager:
                 f"Decision: {confirmed_decision.decision.value} ({confirmed_decision.direction})"
             )
 
-            # 3. Phase 9 Shadow Validation Pipeline (if session active)
+            # 3. Phase 9 Shadow Validation Pipeline (if session active and stream matches symbol/timeframe)
             try:
                 active_sess = ShadowRegistry.get_active_session()
-                if active_sess and active_sess.status == SessionStatusEnum.RUNNING:
+                if (
+                    active_sess
+                    and active_sess.status == SessionStatusEnum.RUNNING
+                    and active_sess.symbol.upper() == symbol.upper()
+                    and active_sess.timeframe == timeframe
+                ):
+                    closed_history = [c for c in history if c.is_closed]
                     signals = ShadowRegistry.get_signals(active_sess.session_id)
-                    ShadowOutcomeEngine.update_pending_outcomes(signals, history)
+                    ShadowOutcomeEngine.update_pending_outcomes(signals, closed_history)
 
-                    shadow_quality = MarketDataQualityValidator.validate_dataset(
-                        candles=history,
+                    _, shadow_quality = MarketDataQualityValidator.validate_dataset(
+                        candles=closed_history,
                         symbol=symbol,
                         timeframe=timeframe,
-                        is_confirmed=True,
                     )
-                    shadow_engine = ShadowValidationEngine(session_id=active_sess.session_id)
+                    shadow_engine = self._shadow_engines.get(active_sess.session_id)
+                    if shadow_engine is None:
+                        shadow_engine = ShadowValidationEngine(
+                            session_id=active_sess.session_id,
+                            symbol=active_sess.symbol,
+                            timeframe=active_sess.timeframe,
+                            existing_signals=signals,
+                        )
+                        self._shadow_engines[active_sess.session_id] = shadow_engine
+
                     new_shadow_sigs = shadow_engine.process_closed_candle(
-                        candles=history,
+                        candles=closed_history,
                         quality=shadow_quality,
                         session_config_hashes=active_sess.configuration_hashes,
                         received_timestamp=now_ms,
+                        candle_index_override=active_sess.candles_processed_count,
                     )
                     if new_shadow_sigs:
                         ShadowRegistry.record_signals(new_shadow_sigs)
-                    ShadowRegistry.update_candle_progress(candle.close_time)
+                    ShadowRegistry.update_candle_progress(
+                        candle.close_time or candle.timestamp,
+                        refresh_metrics=True,
+                    )
             except Exception as shadow_err:
                 logger.error(f"ShadowValidation error on closed candle: {shadow_err}")
 

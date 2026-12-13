@@ -11,8 +11,13 @@ from typing import Optional
 from fastapi import APIRouter, Query, Depends, HTTPException
 from pydantic import BaseModel
 
+from app.core.logging import logger
 from app.data.base import MarketDataProvider
 from app.data.binance import BinanceMarketDataProvider
+from app.indicators.engine import IndicatorEngine
+from app.regime.engine import MarketRegimeEngine
+from app.signals.engine import MultiFactorSignalEngine
+from app.structure.engine import MarketStructureEngine
 from app.scalp.engine import ScalpStrategyEngine
 from app.scalp.models import ScalpSignal
 
@@ -65,14 +70,30 @@ async def get_scalp_signal(
     # ── Read Phase 5 direction as display context (NOT a gate) ───────────────
     phase5_direction = "NEUTRAL"
     try:
-        from app.signals.engine import MultiFactorSignalEngine
         closed_1m = [c for c in candles_1m if c.is_closed]
         if len(closed_1m) >= 60:
-            p5_signal = MultiFactorSignalEngine.compute_signal(
-                closed_1m, symbol=symbol, timeframe="1m"
+            p5_ind = IndicatorEngine.calculate_snapshot(
+                closed_1m, symbol=symbol, timeframe="1m", is_confirmed=True
+            )
+            p5_struct = MarketStructureEngine.evaluate(
+                closed_1m, indicators=p5_ind, is_confirmed=True
+            )
+            p5_regime = MarketRegimeEngine.classify(
+                candles=closed_1m,
+                indicators=p5_ind,
+                structure_state=p5_struct.structure_direction,
+                is_confirmed=True,
+            )
+            p5_signal = MultiFactorSignalEngine.calculate_signal(
+                candles=closed_1m,
+                indicators=p5_ind,
+                regime=p5_regime,
+                structure=p5_struct,
+                is_confirmed=True,
             )
             phase5_direction = p5_signal.direction.value if p5_signal else "NEUTRAL"
-    except Exception:
+    except Exception as exc:
+        logger.warning(f"Failed to compute Phase 5 research direction for {symbol}: {exc}")
         phase5_direction = "NEUTRAL"
 
     # ── Confirmed scalp signal (closed candles only) ─────────────────────────
@@ -97,7 +118,8 @@ async def get_scalp_signal(
                 phase5_direction=phase5_direction,
                 is_preview=True,
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"Failed to compute preview SCALP_V1 signal for {symbol}: {exc}")
             preview = None
 
     return ScalpResponse(

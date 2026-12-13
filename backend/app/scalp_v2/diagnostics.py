@@ -11,7 +11,8 @@ import time
 
 from app.data.schema import Candle
 from app.indicators.engine import IndicatorEngine
-from app.scalp_v2.engine import ScalpV2StrategyEngine
+from app.scalp_v2.engine import ScalpV2StrategyEngine, ScalpV2EngineState
+from app.scalp_v2.evaluation import slice_causal_context_candles
 from app.scalp_v2.models import (
     ScalpV2Direction,
     ScalpV2SetupType,
@@ -266,8 +267,8 @@ class ScalpV2DiagnosticEngine:
             duration_h = total_candles / 60.0
             return cls._empty_report(symbol, total_candles, duration_h, now_ms)
 
-        # Reset strategy state
-        ScalpV2StrategyEngine.reset_state(symbol)
+        # Isolated per-run state so diagnostics never mutate live V2 history/stats
+        diag_state = ScalpV2EngineState()
 
         start_idx = 60
         evaluated_candles = total_candles - start_idx
@@ -294,22 +295,23 @@ class ScalpV2DiagnosticEngine:
 
         # ── 1. Sequential bar-by-bar execution ───────────────────────────────
         for i in range(start_idx, total_candles):
-            window_1m = candles_1m[max(0, i - 100):i]
-            curr_ts = window_1m[-1].timestamp
+            window_1m = candles_1m[max(0, i - 1440):i]
+            curr_candle = window_1m[-1]
+            curr_ts = curr_candle.timestamp
+            curr_close_ts = (
+                curr_candle.close_time if curr_candle.close_time is not None else (curr_ts + 59_999)
+            )
 
-            # Fast binary search/filter for context timestamps
-            w_5m = [c for c in c5m if c.timestamp <= curr_ts]
-            w_5m_slice = w_5m[-30:] if len(w_5m) > 30 else w_5m
-
-            w_15m = [c for c in c15m if c.timestamp <= curr_ts]
-            w_15m_slice = w_15m[-30:] if len(w_15m) > 30 else w_15m
+            w_5m_slice = slice_causal_context_candles(c5m, curr_close_ts, 300_000, max_bars=100)
+            w_15m_slice = slice_causal_context_candles(c15m, curr_close_ts, 900_000, max_bars=60)
 
             sig = ScalpV2StrategyEngine.evaluate(
                 candles_1m=window_1m,
-                candles_5m=w_5m_slice if w_5m_slice else None,
-                candles_15m=w_15m_slice if w_15m_slice else None,
+                candles_5m=w_5m_slice,
+                candles_15m=w_15m_slice,
                 symbol=symbol,
                 is_preview=False,
+                state=diag_state,
             )
 
             if sig.direction in (ScalpV2Direction.BUY, ScalpV2Direction.SELL):
@@ -581,12 +583,12 @@ class ScalpV2DiagnosticEngine:
         # ── 9. Factor Analysis ────────────────────────────────────────────────
         all_factor_names = [
             "1m EMA Trend",
-            "1m VWAP Alignment",
+            "1m VWAP Position",
             "1m MACD Momentum",
             "1m RSI",
             "1m Volume",
             "5m Context Trend",
-            "15m Context Trend",
+            "15m Higher Context",
             "Setup Pattern Bonus",
         ]
         factor_analysis: List[FactorDiagnostic] = []

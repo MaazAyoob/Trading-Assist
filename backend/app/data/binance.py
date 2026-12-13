@@ -1,11 +1,20 @@
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 import time
-from typing import List, Optional
+from typing import List, Optional, Tuple
 import httpx
 from app.core.config import settings
 from app.core.logging import logger
 from app.core.errors import MarketDataException, SymbolNotFoundException
 from app.data.base import MarketDataProvider
-from app.data.schema import Candle, Ticker, OrderBook, OrderBookLevel, RecentTrade
+from app.data.schema import (
+    Candle,
+    Ticker,
+    OrderBook,
+    OrderBookLevel,
+    RecentTrade,
+    resolve_candle_closure,
+)
 
 
 class BinanceMarketDataProvider(MarketDataProvider):
@@ -14,9 +23,16 @@ class BinanceMarketDataProvider(MarketDataProvider):
     Fetches real-time and historical spot data for BTC/USDT and other crypto pairs.
     """
 
+    CONSERVATIVE_LOCAL_FALLBACK_MARGIN_MS = 60_000
+    TIME_SOURCE_EXCHANGE_HTTP_DATE = "EXCHANGE_HTTP_DATE"
+    TIME_SOURCE_LOCAL_FALLBACK_MISSING_DATE = "LOCAL_FALLBACK_MISSING_DATE"
+    TIME_SOURCE_LOCAL_FALLBACK_INVALID_DATE = "LOCAL_FALLBACK_INVALID_DATE"
+
     def __init__(self, base_url: Optional[str] = None):
         self._base_url = base_url or settings.BINANCE_REST_BASE_URL
         self._client: Optional[httpx.AsyncClient] = None
+        self.last_time_source: Optional[str] = None
+        self.last_reference_time_ms: Optional[int] = None
 
     @property
     def provider_name(self) -> str:
@@ -87,9 +103,15 @@ class BinanceMarketDataProvider(MarketDataProvider):
             logger.error(f"Failed to fetch Binance klines for {symbol} {timeframe}: {e}")
             raise MarketDataException(f"Binance API error fetching historical klines: {str(e)}")
 
+        ref_time_ms, time_source = self._resolve_response_time_ms(response)
+        self.last_reference_time_ms = ref_time_ms
+        self.last_time_source = time_source
+
         candles: List[Candle] = []
         for row in raw_klines:
             try:
+                close_time_ms = int(row[6])
+                is_closed, candle_state = resolve_candle_closure(close_time_ms, ref_time_ms)
                 candles.append(
                     Candle(
                         timestamp=int(row[0]),
@@ -98,10 +120,11 @@ class BinanceMarketDataProvider(MarketDataProvider):
                         low=float(row[3]),
                         close=float(row[4]),
                         volume=float(row[5]),
-                        close_time=int(row[6]),
+                        close_time=close_time_ms,
                         quote_volume=float(row[7]),
                         trades_count=int(row[8]),
-                        is_closed=True,
+                        is_closed=is_closed,
+                        state=candle_state,
                     )
                 )
             except (ValueError, IndexError) as parse_err:
@@ -109,6 +132,44 @@ class BinanceMarketDataProvider(MarketDataProvider):
                 continue
 
         return candles
+
+    @classmethod
+    def _resolve_response_time_ms(cls, response: object) -> Tuple[int, str]:
+        """
+        Derive reference exchange time in UTC ms from HTTP Date header when available.
+        Normalizes timezone-naive parsed headers explicitly to UTC.
+        When the Date header is missing or invalid, emits an explicit warning and applies
+        a conservative negative safety margin to local UTC time so clock skew cannot
+        falsely mark a forming candle as closed.
+        """
+        headers = getattr(response, "headers", None)
+        date_hdr = (headers.get("date") or headers.get("Date")) if headers else None
+
+        if date_hdr:
+            try:
+                dt = parsedate_to_datetime(date_hdr)
+                if dt is not None:
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    return int(dt.timestamp() * 1000), cls.TIME_SOURCE_EXCHANGE_HTTP_DATE
+            except (TypeError, ValueError) as err:
+                logger.warning(
+                    f"Invalid Binance HTTP Date header {date_hdr!r} ({err}); "
+                    f"falling back to local UTC time minus {cls.CONSERVATIVE_LOCAL_FALLBACK_MARGIN_MS}ms safety margin."
+                )
+                return (
+                    int(time.time() * 1000) - cls.CONSERVATIVE_LOCAL_FALLBACK_MARGIN_MS,
+                    cls.TIME_SOURCE_LOCAL_FALLBACK_INVALID_DATE,
+                )
+
+        logger.warning(
+            f"Missing HTTP Date header on Binance klines response; "
+            f"falling back to local UTC time minus {cls.CONSERVATIVE_LOCAL_FALLBACK_MARGIN_MS}ms safety margin."
+        )
+        return (
+            int(time.time() * 1000) - cls.CONSERVATIVE_LOCAL_FALLBACK_MARGIN_MS,
+            cls.TIME_SOURCE_LOCAL_FALLBACK_MISSING_DATE,
+        )
 
     async def get_ticker(self, symbol: str) -> Ticker:
         client = await self._get_client()
