@@ -5,20 +5,20 @@ import {
   formatPercentage,
   getScalpStrengthTier,
 } from '../../stores/marketStore';
+import { useShallow } from 'zustand/react/shallow';
 import { Layers, Activity } from 'lucide-react';
 
 interface WatchlistItem {
   symbol: string;
   name: string;
-  basePrice: number;
 }
 
 const WATCHLIST: WatchlistItem[] = [
-  { symbol: 'BTCUSDT', name: 'Bitcoin', basePrice: 65000 },
-  { symbol: 'ETHUSDT', name: 'Ethereum', basePrice: 2800 },
-  { symbol: 'SOLUSDT', name: 'Solana', basePrice: 150 },
-  { symbol: 'BNBUSDT', name: 'BNB', basePrice: 580 },
-  { symbol: 'XRPUSDT', name: 'XRP', basePrice: 0.58 },
+  { symbol: 'BTCUSDT', name: 'Bitcoin' },
+  { symbol: 'ETHUSDT', name: 'Ethereum' },
+  { symbol: 'SOLUSDT', name: 'Solana' },
+  { symbol: 'BNBUSDT', name: 'BNB' },
+  { symbol: 'XRPUSDT', name: 'XRP' },
 ];
 
 export const Watchlist: React.FC = () => {
@@ -33,7 +33,20 @@ export const Watchlist: React.FC = () => {
     selectedScalpStrategy,
     selectedProfileId,
     timeframe,
-  } = useMarketStore();
+  } = useMarketStore(
+    useShallow((s) => ({
+      symbol: s.symbol,
+      setSymbol: s.setSymbol,
+      ticker: s.ticker,
+      candles: s.candles,
+      confirmedTradeDecision: s.confirmedTradeDecision,
+      confirmedScalpSignal: s.confirmedScalpSignal,
+      confirmedScalpV2Signal: s.confirmedScalpV2Signal,
+      selectedScalpStrategy: s.selectedScalpStrategy,
+      selectedProfileId: s.selectedProfileId,
+      timeframe: s.timeframe,
+    }))
+  );
 
   const isScalpProfile = selectedProfileId === 'SCALP_1M_V1' || timeframe === '1m';
 
@@ -53,14 +66,14 @@ export const Watchlist: React.FC = () => {
       <div className="p-1.5 sm:p-2 flex flex-row lg:flex-col gap-1.5 overflow-x-auto lg:overflow-y-auto scrollbar-none max-w-full">
         {WATCHLIST.map((item) => {
           const isSelected = symbol === item.symbol;
-          const isCurrentActive = isSelected && ticker;
-          const price = isCurrentActive
+          const isCurrentActive = isSelected && ticker && ticker.symbol === item.symbol;
+          const price: number | null = isCurrentActive
             ? ticker.price
             : isSelected && candles.length > 0
             ? candles[candles.length - 1].close
-            : item.basePrice;
-          const change = isCurrentActive ? ticker.price_change_percent : 0;
-          const isPositive = change >= 0;
+            : null;
+          const change: number | null = isCurrentActive ? ticker.price_change_percent : null;
+          const isPositive = (change ?? 0) >= 0;
 
           // Scalp Analysis status for active BTCUSDT
           let statusText = 'NOT ANALYZED';
@@ -129,17 +142,21 @@ export const Watchlist: React.FC = () => {
                 </span>
                 <span
                   className={`text-[10px] font-mono font-bold px-1 rounded ${
-                    isPositive ? 'text-emerald-400 bg-emerald-500/10' : 'text-rose-400 bg-rose-500/10'
+                    change === null
+                      ? 'text-slate-500 bg-slate-800/60'
+                      : isPositive
+                      ? 'text-emerald-400 bg-emerald-500/10'
+                      : 'text-rose-400 bg-rose-500/10'
                   }`}
                 >
-                  {formatPercentage(change)}
+                  {change !== null ? formatPercentage(change) : '—'}
                 </span>
               </div>
 
               <div className="flex items-center justify-between mt-1 gap-1">
                 <span className="text-[10px] text-slate-400 font-sans truncate">{item.name}</span>
                 <span className="font-mono text-xs font-bold text-slate-200">
-                  ${formatSymbolPrice(item.symbol, price)}
+                  {price !== null ? `$${formatSymbolPrice(item.symbol, price)}` : '—'}
                 </span>
               </div>
 
@@ -157,8 +174,8 @@ export const Watchlist: React.FC = () => {
                   </div>
                 ) : (
                   <div className="flex items-center justify-between w-full">
-                    <span className="text-slate-500 font-normal">NOT ANALYZED</span>
-                    <span className="text-[8px] text-slate-600">--</span>
+                    <span className="text-slate-500 font-normal">SELECT TO LOAD</span>
+                    <span className="text-[8px] text-slate-600">INACTIVE</span>
                   </div>
                 )}
               </div>

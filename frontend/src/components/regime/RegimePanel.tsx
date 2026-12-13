@@ -1,10 +1,19 @@
 import React, { useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { Compass, CheckCircle2, AlertTriangle, ShieldAlert, Lock, Eye } from 'lucide-react';
 import { useMarketStore } from '../../stores/marketStore';
 import { DataQualityBadge } from '../indicators/DataQualityBadge';
 
 export const RegimePanel: React.FC = () => {
-  const { symbol, timeframe, confirmedRegime, realtimeRegime, quality } = useMarketStore();
+  const { symbol, timeframe, confirmedRegime, realtimeRegime, quality } = useMarketStore(
+    useShallow((s) => ({
+      symbol: s.symbol,
+      timeframe: s.timeframe,
+      confirmedRegime: s.confirmedRegime,
+      realtimeRegime: s.realtimeRegime,
+      quality: s.quality,
+    }))
+  );
   const [viewMode, setViewMode] = useState<'confirmed' | 'realtime'>('confirmed');
 
   const activeRegime = viewMode === 'confirmed' ? confirmedRegime : (realtimeRegime || confirmedRegime);

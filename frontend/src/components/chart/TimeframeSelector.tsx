@@ -1,11 +1,18 @@
 import React from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { Timeframe } from '../../types/market';
 import { useMarketStore } from '../../stores/marketStore';
 
 const TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '1h', '4h', '1d'];
 
 export const TimeframeSelector: React.FC = () => {
-  const { timeframe, setTimeframe, isLoading } = useMarketStore();
+  const { timeframe, setTimeframe, isLoading } = useMarketStore(
+    useShallow((s) => ({
+      timeframe: s.timeframe,
+      setTimeframe: s.setTimeframe,
+      isLoading: s.isLoading,
+    }))
+  );
 
   return (
     <div className="flex items-center gap-1 bg-surface-card p-1 rounded-md border border-border-subtle select-none">

@@ -1,10 +1,19 @@
 import React, { useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { ShieldAlert, Compass, Activity, Layers, BarChart2, CheckCircle2, AlertTriangle, Lock, Eye, ArrowUpRight, ArrowDownRight, Info } from 'lucide-react';
 import { useMarketStore } from '../../stores/marketStore';
 import { DataQualityBadge } from '../indicators/DataQualityBadge';
 
 export const SignalResearchPanel: React.FC = () => {
-  const { symbol, timeframe, confirmedSignal, realtimeSignal, quality } = useMarketStore();
+  const { symbol, timeframe, confirmedSignal, realtimeSignal, quality } = useMarketStore(
+    useShallow((s) => ({
+      symbol: s.symbol,
+      timeframe: s.timeframe,
+      confirmedSignal: s.confirmedSignal,
+      realtimeSignal: s.realtimeSignal,
+      quality: s.quality,
+    }))
+  );
   const [viewMode, setViewMode] = useState<'confirmed' | 'realtime'>('confirmed');
 
   const activeSignal = viewMode === 'confirmed' ? confirmedSignal : (realtimeSignal || confirmedSignal);

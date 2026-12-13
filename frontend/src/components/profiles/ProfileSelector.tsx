@@ -1,7 +1,8 @@
 import React, { useState, useRef, useEffect } from 'react';
 import ReactDOM from 'react-dom';
+import { useShallow } from 'zustand/react/shallow';
 import { useMarketStore } from '../../stores/marketStore';
-import { ChevronDown, Zap, BarChart2, Target, Waves, Mountain } from 'lucide-react';
+import { ChevronDown, Zap, BarChart2, Target, Waves, Mountain, Clock } from 'lucide-react';
 
 interface ProfileItem {
   id: string;
@@ -55,14 +56,31 @@ const PROFILES: ProfileItem[] = [
   },
 ];
 
+const CUSTOM_1H_DISPLAY: ProfileItem = {
+  id: 'ANALYSIS_1H_CUSTOM',
+  name: '⏱ 1H CUSTOM',
+  tf: '1h',
+  context: 'Standalone',
+  desc: 'Standalone 1h timeframe analysis.',
+  icon: Clock,
+};
+
 export const ProfileSelector: React.FC = () => {
-  const { selectedProfileId, setProfile } = useMarketStore();
+  const { selectedProfileId, setProfile } = useMarketStore(
+    useShallow((s) => ({
+      selectedProfileId: s.selectedProfileId,
+      setProfile: s.setProfile,
+    }))
+  );
   const [isOpen, setIsOpen] = useState(false);
   const [rect, setRect] = useState<DOMRect | null>(null);
   const [dropdownStyle, setDropdownStyle] = useState<React.CSSProperties>({});
   const buttonRef = useRef<HTMLButtonElement>(null);
 
-  const currentProfile = PROFILES.find((p) => p.id === selectedProfileId) || PROFILES[0];
+  const currentProfile =
+    selectedProfileId === 'ANALYSIS_1H_CUSTOM'
+      ? CUSTOM_1H_DISPLAY
+      : PROFILES.find((p) => p.id === selectedProfileId) || PROFILES[0];
   const Icon = currentProfile.icon;
 
   // Compute fixed position from the button's bounding rect so the dropdown

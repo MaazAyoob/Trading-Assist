@@ -24,6 +24,7 @@ import {
 } from '../types/profiles';
 import { ScalpSignal, ScalpDirection } from '../types/scalp';
 import {
+  ScalpV2Direction,
   ScalpV2Signal,
   ScalpV2StatsResponse,
   ScalpV2HistoryItem,
@@ -161,7 +162,7 @@ export interface ScalpActionGuidance {
 
 export function getScalpActionGuidance(
   score: number | null | undefined,
-  direction: ScalpDirection | null | undefined
+  direction: ScalpDirection | ScalpV2Direction | null | undefined
 ): ScalpActionGuidance {
   if (!direction || direction === 'NO_TRADE' || score === null || score === undefined || isNaN(score)) {
     return {
@@ -171,7 +172,16 @@ export function getScalpActionGuidance(
     };
   }
 
-  if (score >= 65) {
+  if (direction === 'WATCH') {
+    return {
+      action: 'WAIT FOR CONFIRMATION',
+      badgeClass: 'bg-amber-600/90 hover:bg-amber-500 text-white shadow-lg shadow-amber-600/25 border-amber-400/50',
+      explanation: 'Setup is in WATCH state. Wait for full BUY/SELL qualification before acting.',
+    };
+  }
+
+  const magnitude = Math.abs(score);
+  if (magnitude >= 65) {
     return {
       action: 'TAKE TRADE',
       badgeClass: direction === 'BUY'
@@ -180,7 +190,7 @@ export function getScalpActionGuidance(
       explanation: 'Directional factors pass primary qualification thresholds.',
     };
   }
-  if (score >= 50) {
+  if (magnitude >= 50) {
     return {
       action: 'WAIT FOR CONFIRMATION',
       badgeClass: 'bg-amber-600/90 hover:bg-amber-500 text-white shadow-lg shadow-amber-600/25 border-amber-400/50',
@@ -194,12 +204,40 @@ export function getScalpActionGuidance(
   };
 }
 
+let activeHistoricalAbort: AbortController | null = null;
+let historicalRequestSeq = 0;
+let scalpRequestSeq = 0;
+let diagnosticsRequestSeq = 0;
+let evaluationRequestSeq = 0;
+let comparisonRequestSeq = 0;
+let activeProfileCompAbort: AbortController | null = null;
+let profileCompRequestSeq = 0;
+
+export function mapTimeframeToProfile(timeframe: Timeframe): string {
+  switch (timeframe) {
+    case '1m':
+      return 'SCALP_1M_V1';
+    case '5m':
+      return 'INTRADAY_5M_V1';
+    case '15m':
+      return 'TRADING_15M_V1';
+    case '1h':
+      return 'ANALYSIS_1H_CUSTOM';
+    case '4h':
+      return 'SWING_4H_V1';
+    case '1d':
+      return 'POSITION_1D_V1';
+    default:
+      return 'TRADING_15M_V1';
+  }
+}
+
 interface MarketStoreState {
   symbol: string;
   timeframe: Timeframe;
   connectionState: ConnectionState;
   connectionMessage: string;
-  latencyMs: number;
+  latencyMs: number | null;
   isStale: boolean;
   candles: Candle[];
   ticker: Ticker | null;
@@ -275,7 +313,7 @@ export const useMarketStore = create<MarketStoreState>((set, get) => ({
   timeframe: '1m',
   connectionState: 'OFFLINE',
   connectionMessage: 'Initializing...',
-  latencyMs: 12,
+  latencyMs: null,
   isStale: false,
   candles: [],
   ticker: null,
@@ -338,11 +376,14 @@ export const useMarketStore = create<MarketStoreState>((set, get) => ({
   lastUpdated: Date.now(),
 
   setSymbol: (symbol: string) => {
-    if (get().symbol !== symbol) {
+    const normalized = symbol.toUpperCase();
+    if (get().symbol !== normalized) {
       set({
-        symbol,
+        symbol: normalized,
         candles: [],
         ticker: null,
+        quality: null,
+        indicatorHistory: [],
         confirmedSnapshot: null,
         realtimeSnapshot: null,
         confirmedRegime: null,
@@ -358,27 +399,30 @@ export const useMarketStore = create<MarketStoreState>((set, get) => ({
         tradeDecisionHistory: [],
         confirmedScalpSignal: null,
         previewScalpSignal: null,
+        confirmedScalpV2Signal: null,
+        previewScalpV2Signal: null,
+        scalpV2Stats: null,
+        scalpV2History: [],
+        scalpComparison: null,
+        scalpV2Evaluation: null,
+        scalpV2Diagnostics: null,
         activeProfileResult: null,
+        error: null,
+        scalpError: null,
         isLoading: true,
       });
-      get().loadHistoricalData();
     }
   },
 
   setTimeframe: (timeframe: Timeframe) => {
-    if (get().timeframe !== timeframe) {
-      // Map timeframe to profile
-      let targetProfile = 'TRADING_15M_V1';
-      if (timeframe === '1m') targetProfile = 'SCALP_1M_V1';
-      else if (timeframe === '5m') targetProfile = 'INTRADAY_5M_V1';
-      else if (timeframe === '15m') targetProfile = 'TRADING_15M_V1';
-      else if (timeframe === '4h') targetProfile = 'SWING_4H_V1';
-      else if (timeframe === '1d') targetProfile = 'POSITION_1D_V1';
-
+    const targetProfile = mapTimeframeToProfile(timeframe);
+    if (get().timeframe !== timeframe || get().selectedProfileId !== targetProfile) {
       set({
         timeframe,
         selectedProfileId: targetProfile,
         candles: [],
+        quality: null,
+        indicatorHistory: [],
         confirmedSnapshot: null,
         realtimeSnapshot: null,
         confirmedRegime: null,
@@ -394,27 +438,31 @@ export const useMarketStore = create<MarketStoreState>((set, get) => ({
         tradeDecisionHistory: [],
         confirmedScalpSignal: null,
         previewScalpSignal: null,
+        confirmedScalpV2Signal: null,
+        previewScalpV2Signal: null,
         activeProfileResult: null,
+        error: null,
         isLoading: true,
       });
-      get().loadHistoricalData();
     }
   },
 
   setProfile: (profileId: string) => {
-    if (get().selectedProfileId !== profileId) {
-      let targetTf: Timeframe = '15m';
-      if (profileId === 'SCALP_1M_V1') targetTf = '1m';
-      else if (profileId === 'INTRADAY_5M_V1') targetTf = '5m';
-      else if (profileId === 'TRADING_15M_V1') targetTf = '15m';
-      else if (profileId === 'SWING_4H_V1') targetTf = '4h';
-      else if (profileId === 'POSITION_1D_V1') targetTf = '1d';
+    let targetTf: Timeframe = '15m';
+    if (profileId === 'SCALP_1M_V1') targetTf = '1m';
+    else if (profileId === 'INTRADAY_5M_V1') targetTf = '5m';
+    else if (profileId === 'TRADING_15M_V1') targetTf = '15m';
+    else if (profileId === 'SWING_4H_V1') targetTf = '4h';
+    else if (profileId === 'POSITION_1D_V1') targetTf = '1d';
 
+    if (get().selectedProfileId !== profileId || get().timeframe !== targetTf) {
       // Immediate wipe of state to prevent stale leakage on profile switch
       set({
         selectedProfileId: profileId,
         timeframe: targetTf,
         candles: [],
+        quality: null,
+        indicatorHistory: [],
         confirmedSnapshot: null,
         realtimeSnapshot: null,
         confirmedRegime: null,
@@ -430,10 +478,12 @@ export const useMarketStore = create<MarketStoreState>((set, get) => ({
         tradeDecisionHistory: [],
         confirmedScalpSignal: null,
         previewScalpSignal: null,
+        confirmedScalpV2Signal: null,
+        previewScalpV2Signal: null,
         activeProfileResult: null,
+        error: null,
         isLoading: true,
       });
-      get().loadHistoricalData();
     }
   },
 
@@ -444,7 +494,18 @@ export const useMarketStore = create<MarketStoreState>((set, get) => ({
       if (multi && multi.candidate_decisions && multi.candidate_decisions[strategyId]) {
         set({ confirmedTradeDecision: multi.candidate_decisions[strategyId] });
       } else {
-        get().loadHistoricalData();
+        const { symbol, timeframe } = get();
+        fetchTradeDecision(symbol, timeframe, true, strategyId)
+          .then((decisionRes) => {
+            if (get().symbol === symbol && get().timeframe === timeframe && get().selectedStrategyId === strategyId) {
+              set({
+                confirmedTradeDecision: decisionRes.confirmed_decision,
+                realtimeTradeDecision: decisionRes.realtime_preview ?? null,
+                multiStrategyDecisions: decisionRes.multi_strategy ?? null,
+              });
+            }
+          })
+          .catch((err) => console.error('Failed to switch strategy context:', err));
       }
     }
   },
@@ -473,7 +534,11 @@ export const useMarketStore = create<MarketStoreState>((set, get) => ({
   setSelectedScalpStrategy: (strategy: 'SCALP_V1' | 'SCALP_V2') => {
     if (get().selectedScalpStrategy !== strategy) {
       set({ selectedScalpStrategy: strategy });
-      get().loadHistoricalData();
+      if (strategy === 'SCALP_V2' && !get().confirmedScalpV2Signal) {
+        get().loadScalpV2Signal();
+      } else if (strategy === 'SCALP_V1' && !get().confirmedScalpSignal) {
+        get().loadScalpSignal();
+      }
     }
   },
 
@@ -497,9 +562,11 @@ export const useMarketStore = create<MarketStoreState>((set, get) => ({
 
   loadScalpSignal: async () => {
     const { symbol } = get();
+    const reqId = ++scalpRequestSeq;
     set({ isScalpLoading: true, scalpError: null });
     try {
       const res = await fetchScalpSignal(symbol, true);
+      if (reqId !== scalpRequestSeq || get().symbol !== symbol) return;
       set({
         confirmedScalpSignal: res.confirmed_signal,
         previewScalpSignal: res.preview_signal ?? null,
@@ -507,21 +574,26 @@ export const useMarketStore = create<MarketStoreState>((set, get) => ({
         scalpError: null,
       });
     } catch (err: any) {
+      if (reqId !== scalpRequestSeq) return;
       set({ scalpError: err.message || 'Failed to fetch Scalp V1 signal', isScalpLoading: false });
     }
   },
 
   loadScalpV2Signal: async () => {
     const { symbol } = get();
+    const reqId = ++scalpRequestSeq;
     set({ isScalpLoading: true, scalpError: null });
     try {
       const res = await fetchScalpV2Signal(symbol, true);
+      if (reqId !== scalpRequestSeq || get().symbol !== symbol) return;
       set({
         confirmedScalpV2Signal: res.confirmed_signal,
-        previewScalpV2Signal: res.preview_signal,
+        previewScalpV2Signal: res.preview_signal ?? null,
         isScalpLoading: false,
+        scalpError: null,
       });
     } catch (err: any) {
+      if (reqId !== scalpRequestSeq) return;
       set({ scalpError: err.message || 'Failed to fetch Scalp V2 signal', isScalpLoading: false });
     }
   },
@@ -530,7 +602,9 @@ export const useMarketStore = create<MarketStoreState>((set, get) => ({
     const { symbol } = get();
     try {
       const stats = await fetchScalpV2Stats(symbol);
-      set({ scalpV2Stats: stats });
+      if (get().symbol === symbol) {
+        set({ scalpV2Stats: stats });
+      }
     } catch (err) {
       console.error('Error loading Scalp V2 stats:', err);
     }
@@ -540,7 +614,9 @@ export const useMarketStore = create<MarketStoreState>((set, get) => ({
     const { symbol } = get();
     try {
       const history = await fetchScalpV2History(symbol, 50);
-      set({ scalpV2History: history });
+      if (get().symbol === symbol) {
+        set({ scalpV2History: history });
+      }
     } catch (err) {
       console.error('Error loading Scalp V2 history:', err);
     }
@@ -548,9 +624,12 @@ export const useMarketStore = create<MarketStoreState>((set, get) => ({
 
   loadScalpComparison: async () => {
     const { symbol } = get();
+    const reqId = ++comparisonRequestSeq;
     try {
       const comp = await fetchScalpComparison(symbol);
-      set({ scalpComparison: comp });
+      if (reqId === comparisonRequestSeq && get().symbol === symbol) {
+        set({ scalpComparison: comp });
+      }
     } catch (err) {
       console.error('Error loading Scalp comparison:', err);
     }
@@ -558,9 +637,12 @@ export const useMarketStore = create<MarketStoreState>((set, get) => ({
 
   loadScalpV2Evaluation: async () => {
     const { symbol } = get();
+    const reqId = ++evaluationRequestSeq;
     try {
       const report = await fetchScalpV2Evaluation(symbol, 1000);
-      set({ scalpV2Evaluation: report });
+      if (reqId === evaluationRequestSeq && get().symbol === symbol) {
+        set({ scalpV2Evaluation: report });
+      }
     } catch (err) {
       console.error('Error loading Scalp V2 evaluation report:', err);
     }
@@ -568,18 +650,31 @@ export const useMarketStore = create<MarketStoreState>((set, get) => ({
 
   loadScalpV2Diagnostics: async () => {
     const { symbol } = get();
+    const reqId = ++diagnosticsRequestSeq;
     try {
       const diag = await fetchScalpV2Diagnostics(symbol, 1000);
-      set({ scalpV2Diagnostics: diag });
+      if (reqId === diagnosticsRequestSeq && get().symbol === symbol) {
+        set({ scalpV2Diagnostics: diag });
+      }
     } catch (err) {
       console.error('Error loading Scalp V2 diagnostics:', err);
     }
   },
 
   loadHistoricalData: async () => {
+    if (activeHistoricalAbort) {
+      activeHistoricalAbort.abort();
+    }
+    const controller = new AbortController();
+    activeHistoricalAbort = controller;
+    const reqId = ++historicalRequestSeq;
+
     const { symbol, timeframe, selectedStrategyId, selectedProfileId } = get();
+    const isScalpMode = selectedProfileId === 'SCALP_1M_V1' || timeframe === '1m';
+    const profileToFetch = timeframe === '1h' ? 'TRADING_15M_V1' : selectedProfileId;
     const startTime = Date.now();
     set({ isLoading: true, error: null });
+
     try {
       const [
         candles,
@@ -598,34 +693,36 @@ export const useMarketStore = create<MarketStoreState>((set, get) => ({
         scalpV2Res,
         scalpV2StatsRes,
         scalpV2HistoryRes,
-        scalpV2EvalRes,
-        scalpV2DiagRes,
       ] = await Promise.all([
-        fetchHistoricalKlines(symbol, timeframe, 300),
-        fetchTicker(symbol).catch(() => null),
-        fetchIndicators(symbol, timeframe, true).catch(() => null),
-        fetchIndicatorHistory(symbol, timeframe, 300).catch(() => []),
-        fetchRegime(symbol, timeframe, true).catch(() => null),
-        fetchStructure(symbol, timeframe, true).catch(() => null),
-        fetchSignal(symbol, timeframe, true).catch(() => null),
-        fetchSignalHistory(symbol, timeframe, 50).catch(() => []),
-        fetchTradeDecision(symbol, timeframe, true, selectedStrategyId).catch(() => null),
-        fetchTradeDecisionHistory(symbol, timeframe, selectedStrategyId, 50).catch(() => []),
-        fetchTradingProfiles().catch(() => []),
-        fetchProfileContext(selectedProfileId, symbol, selectedStrategyId).catch(() => null),
-        fetchScalpSignal(symbol, true).catch(() => null),
-        fetchScalpV2Signal(symbol, true).catch(() => null),
-        fetchScalpV2Stats(symbol).catch(() => null),
-        fetchScalpV2History(symbol, 50).catch(() => []),
-        fetchScalpV2Evaluation(symbol, 1000).catch(() => null),
-        fetchScalpV2Diagnostics(symbol, 1000).catch(() => null),
+        fetchHistoricalKlines(symbol, timeframe, 300, controller.signal),
+        fetchTicker(symbol, controller.signal).catch(() => null),
+        fetchIndicators(symbol, timeframe, true, controller.signal).catch(() => null),
+        fetchIndicatorHistory(symbol, timeframe, 300, controller.signal).catch(() => []),
+        fetchRegime(symbol, timeframe, true, controller.signal).catch(() => null),
+        fetchStructure(symbol, timeframe, true, controller.signal).catch(() => null),
+        fetchSignal(symbol, timeframe, true, controller.signal).catch(() => null),
+        fetchSignalHistory(symbol, timeframe, 50, controller.signal).catch(() => []),
+        fetchTradeDecision(symbol, timeframe, true, selectedStrategyId, controller.signal).catch(() => null),
+        fetchTradeDecisionHistory(symbol, timeframe, selectedStrategyId, 50, controller.signal).catch(() => []),
+        get().profilesList.length > 0
+          ? Promise.resolve(get().profilesList)
+          : fetchTradingProfiles(controller.signal).catch(() => []),
+        fetchProfileContext(profileToFetch, symbol, selectedStrategyId, controller.signal).catch(() => null),
+        isScalpMode ? fetchScalpSignal(symbol, true, controller.signal).catch(() => null) : Promise.resolve(null),
+        isScalpMode ? fetchScalpV2Signal(symbol, true, controller.signal).catch(() => null) : Promise.resolve(null),
+        isScalpMode ? fetchScalpV2Stats(symbol, controller.signal).catch(() => null) : Promise.resolve(null),
+        isScalpMode ? fetchScalpV2History(symbol, 50, controller.signal).catch(() => []) : Promise.resolve([]),
       ]);
 
-      const latency = Math.max(5, Math.min(250, Date.now() - startTime));
+      if (controller.signal.aborted || reqId !== historicalRequestSeq) {
+        return;
+      }
+
+      const latency = Math.max(1, Date.now() - startTime);
 
       set({
         candles,
-        ticker: ticker || get().ticker,
+        ticker: ticker ?? null,
         confirmedSnapshot: indicatorRes?.confirmed_snapshot || null,
         realtimeSnapshot: indicatorRes?.realtime_snapshot || null,
         confirmedRegime: regimeRes?.confirmed_snapshot || null,
@@ -636,28 +733,33 @@ export const useMarketStore = create<MarketStoreState>((set, get) => ({
         realtimeSignal: signalRes?.realtime_signal || null,
         signalHistory: sigHistory || [],
         confirmedTradeDecision: decisionRes?.confirmed_decision || null,
-        realtimeTradeDecision: decisionRes?.realtime_decision || null,
-        multiStrategyDecisions: decisionRes?.multi_strategy_decisions || null,
+        realtimeTradeDecision: decisionRes?.realtime_preview ?? null,
+        multiStrategyDecisions: decisionRes?.multi_strategy ?? null,
         tradeDecisionHistory: decHistory || [],
-        confirmedScalpSignal: scalpRes?.confirmed_signal || null,
-        previewScalpSignal: scalpRes?.preview_signal || null,
-        confirmedScalpV2Signal: scalpV2Res?.confirmed_signal || null,
-        previewScalpV2Signal: scalpV2Res?.preview_signal || null,
-        scalpV2Stats: scalpV2StatsRes || null,
-        scalpV2History: scalpV2HistoryRes || [],
-        scalpV2Evaluation: scalpV2EvalRes || null,
-        scalpV2Diagnostics: scalpV2DiagRes || null,
+        ...(isScalpMode
+          ? {
+              confirmedScalpSignal: scalpRes?.confirmed_signal || null,
+              previewScalpSignal: scalpRes?.preview_signal ?? null,
+              confirmedScalpV2Signal: scalpV2Res?.confirmed_signal || null,
+              previewScalpV2Signal: scalpV2Res?.preview_signal ?? null,
+              scalpV2Stats: scalpV2StatsRes || null,
+              scalpV2History: scalpV2HistoryRes || [],
+            }
+          : {}),
         profilesList: profiles || [],
         activeProfileResult: profContext || null,
         quality: indicatorRes?.quality || null,
         indicatorHistory: history || [],
         latencyMs: latency,
-        isStale: false,
+        isStale: Boolean(indicatorRes?.quality?.stale),
         isLoading: false,
         isScalpLoading: false,
         lastUpdated: Date.now(),
       });
     } catch (err: any) {
+      if (controller.signal.aborted || err?.name === 'AbortError' || reqId !== historicalRequestSeq) {
+        return;
+      }
       console.error('Error loading historical market data:', err);
       set({
         error: err.message || 'Failed to load historical data',
@@ -668,12 +770,22 @@ export const useMarketStore = create<MarketStoreState>((set, get) => ({
   },
 
   loadProfileComparison: async () => {
+    if (activeProfileCompAbort) {
+      activeProfileCompAbort.abort();
+    }
+    const controller = new AbortController();
+    activeProfileCompAbort = controller;
+    const reqId = ++profileCompRequestSeq;
     const { symbol } = get();
     try {
-      const comp = await fetchProfileComparison(symbol);
-      set({ profileComparison: comp });
-    } catch (err) {
-      console.error('Error loading profile comparison:', err);
+      const comp = await fetchProfileComparison(symbol, controller.signal);
+      if (!controller.signal.aborted && reqId === profileCompRequestSeq && get().symbol === symbol) {
+        set({ profileComparison: comp });
+      }
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        console.error('Error loading profile comparison:', err);
+      }
     }
   },
 

@@ -1,9 +1,9 @@
-import React, { useEffect, useState, useCallback, useMemo } from 'react';
+import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   TrendingUp,
   TrendingDown,
   MinusCircle,
-  Clock,
   Shield,
   Zap,
   AlertTriangle,
@@ -15,20 +15,14 @@ import {
   ChevronUp,
   Layers,
   Sparkles,
-  Radio,
   BarChart3,
   History,
   GitCompare,
   Eye,
 } from 'lucide-react';
-import { ScalpSignal, ScalpDirection } from '../../types/scalp';
+import { ScalpSignal } from '../../types/scalp';
 import {
   ScalpV2Signal,
-  ScalpV2Direction,
-  HorizonResult,
-  ScoreBucketResult,
-  SetupQualityResult,
-  ScalpV2DiagnosticReport,
   ScoreBucketDiagnostic,
   SetupDiagnostic,
   FactorDiagnostic,
@@ -36,23 +30,26 @@ import {
 import {
   fetchScalpSignal,
   fetchScalpV2Signal,
-  fetchScalpV2Stats,
-  fetchScalpV2History,
-  fetchScalpComparison,
-  fetchScalpV2Diagnostics,
 } from '../../services/api';
 import {
   useMarketStore,
   getScalpStrengthTier,
   getScalpActionGuidance,
+  formatSymbolPrice,
 } from '../../stores/marketStore';
 
-const REFRESH_INTERVAL_MS = 8_000;
+const REFRESH_INTERVAL_MS = 15_000;
+
+function safePct(numerator: number, denominator: number, decimals = 1): string {
+  if (!denominator || denominator <= 0) return (0).toFixed(decimals);
+  return ((numerator / denominator) * 100).toFixed(decimals);
+}
 
 export const ScalpHero: React.FC = () => {
   const {
     symbol,
     connectionState,
+    isStale,
     selectedScalpStrategy,
     setSelectedScalpStrategy,
     confirmedScalpSignal,
@@ -64,6 +61,7 @@ export const ScalpHero: React.FC = () => {
     scalpComparison,
     scalpV2Evaluation,
     scalpV2Diagnostics,
+    scalpError,
     setScalpSignal,
     setScalpV2Signal,
     loadScalpV2Stats,
@@ -71,10 +69,37 @@ export const ScalpHero: React.FC = () => {
     loadScalpComparison,
     loadScalpV2Evaluation,
     loadScalpV2Diagnostics,
-  } = useMarketStore();
+  } = useMarketStore(
+    useShallow((s) => ({
+      symbol: s.symbol,
+      connectionState: s.connectionState,
+      isStale: s.isStale,
+      selectedScalpStrategy: s.selectedScalpStrategy,
+      setSelectedScalpStrategy: s.setSelectedScalpStrategy,
+      confirmedScalpSignal: s.confirmedScalpSignal,
+      previewScalpSignal: s.previewScalpSignal,
+      confirmedScalpV2Signal: s.confirmedScalpV2Signal,
+      previewScalpV2Signal: s.previewScalpV2Signal,
+      scalpV2Stats: s.scalpV2Stats,
+      scalpV2History: s.scalpV2History,
+      scalpComparison: s.scalpComparison,
+      scalpV2Evaluation: s.scalpV2Evaluation,
+      scalpV2Diagnostics: s.scalpV2Diagnostics,
+      scalpError: s.scalpError,
+      setScalpSignal: s.setScalpSignal,
+      setScalpV2Signal: s.setScalpV2Signal,
+      loadScalpV2Stats: s.loadScalpV2Stats,
+      loadScalpV2History: s.loadScalpV2History,
+      loadScalpComparison: s.loadScalpComparison,
+      loadScalpV2Evaluation: s.loadScalpV2Evaluation,
+      loadScalpV2Diagnostics: s.loadScalpV2Diagnostics,
+    }))
+  );
 
   const [showPreview, setShowPreview] = useState<boolean>(false);
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [isDiagnosticsLoading, setIsDiagnosticsLoading] = useState<boolean>(false);
+  const [isCompareLoading, setIsCompareLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [showFactors, setShowFactors] = useState<boolean>(() => {
     if (typeof window !== 'undefined') return window.innerWidth >= 1024;
@@ -85,29 +110,41 @@ export const ScalpHero: React.FC = () => {
   const [showCompareModal, setShowCompareModal] = useState<boolean>(false);
   const [lastRefresh, setLastRefresh] = useState<number>(Date.now());
   const [refreshAge, setRefreshAge] = useState<number>(0);
+  const pollAbortRef = useRef<AbortController | null>(null);
 
   const isV2 = selectedScalpStrategy === 'SCALP_V2';
 
   const loadData = useCallback(async () => {
+    if (pollAbortRef.current) {
+      pollAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    pollAbortRef.current = controller;
+
     try {
+      setIsLoading(true);
       setError(null);
       if (isV2) {
-        const res = await fetchScalpV2Signal(symbol, true);
+        const res = await fetchScalpV2Signal(symbol, true, controller.signal);
+        if (controller.signal.aborted) return;
         setScalpV2Signal(res.confirmed_signal, res.preview_signal ?? null);
         loadScalpV2Stats();
-        loadScalpV2Evaluation();
-        loadScalpV2Diagnostics();
       } else {
-        const res = await fetchScalpSignal(symbol, true);
+        const res = await fetchScalpSignal(symbol, true, controller.signal);
+        if (controller.signal.aborted) return;
         setScalpSignal(res.confirmed_signal, res.preview_signal ?? null);
       }
       setLastRefresh(Date.now());
     } catch (e: any) {
-      setError(e.message || 'Failed to load scalp signal');
+      if (e?.name !== 'AbortError') {
+        setError(e.message || 'Failed to load scalp signal');
+      }
     } finally {
-      setIsLoading(false);
+      if (!controller.signal.aborted) {
+        setIsLoading(false);
+      }
     }
-  }, [symbol, isV2, setScalpSignal, setScalpV2Signal, loadScalpV2Stats, loadScalpV2Evaluation, loadScalpV2Diagnostics]);
+  }, [symbol, isV2, setScalpSignal, setScalpV2Signal, loadScalpV2Stats]);
 
   useEffect(() => {
     const tick = setInterval(() => {
@@ -117,10 +154,14 @@ export const ScalpHero: React.FC = () => {
   }, [lastRefresh]);
 
   useEffect(() => {
-    setIsLoading(true);
-    loadData();
+    setLastRefresh(Date.now());
     const interval = setInterval(loadData, REFRESH_INTERVAL_MS);
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      if (pollAbortRef.current) {
+        pollAbortRef.current.abort();
+      }
+    };
   }, [loadData]);
 
   // Active V1 or V2 signal
@@ -175,7 +216,16 @@ export const ScalpHero: React.FC = () => {
       <div className="relative z-10 px-4 sm:px-6 py-3 border-b border-slate-800/80 bg-slate-950/60 backdrop-blur-md flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shadow-sm shadow-emerald-400/50" />
+            <span
+              className={`w-2.5 h-2.5 rounded-full shadow-sm ${
+                connectionState === 'LIVE' && !isStale
+                  ? 'bg-emerald-400 animate-pulse shadow-emerald-400/50'
+                  : connectionState === 'RECONNECTING' || isStale
+                  ? 'bg-amber-400 shadow-amber-400/50'
+                  : 'bg-rose-500 shadow-rose-500/50'
+              }`}
+              title={`Stream: ${connectionState}`}
+            />
             <span className="text-xs font-black uppercase tracking-widest text-slate-200">
               {symbol}
             </span>
@@ -256,11 +306,17 @@ export const ScalpHero: React.FC = () => {
             <>
               <button
                 onClick={() => {
-                  loadScalpV2Stats();
                   setShowStatsModal(true);
+                  loadScalpV2Stats();
+                  if (!scalpV2Diagnostics || scalpV2Diagnostics.symbol !== symbol || !scalpV2Evaluation || scalpV2Evaluation.symbol !== symbol) {
+                    setIsDiagnosticsLoading(true);
+                    Promise.all([loadScalpV2Diagnostics(), loadScalpV2Evaluation()]).finally(() =>
+                      setIsDiagnosticsLoading(false)
+                    );
+                  }
                 }}
                 className="p-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-800 text-slate-300 hover:text-white border border-slate-700 transition"
-                title="Frequency Statistics"
+                title="Frequency Statistics & On-Demand Diagnostics"
               >
                 <BarChart3 className="w-4 h-4" />
               </button>
@@ -280,8 +336,9 @@ export const ScalpHero: React.FC = () => {
 
           <button
             onClick={() => {
-              loadScalpComparison();
               setShowCompareModal(true);
+              setIsCompareLoading(true);
+              loadScalpComparison().finally(() => setIsCompareLoading(false));
             }}
             className="p-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-800 text-slate-300 hover:text-white border border-slate-700 transition"
             title="Compare V1 vs V2"
@@ -302,6 +359,20 @@ export const ScalpHero: React.FC = () => {
 
       {/* MAIN HERO CONTENT GRID */}
       <div className="p-4 sm:p-6 space-y-6">
+        {(error || scalpError) && (
+          <div className="p-3 rounded-xl bg-rose-950/60 border border-rose-500/40 flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-rose-200">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span>{error || scalpError}</span>
+            </div>
+            <button
+              onClick={loadData}
+              className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold text-[11px]"
+            >
+              Retry
+            </button>
+          </div>
+        )}
         {/* ROW 1: DIRECTION BADGE & SCORE & ACTION */}
         <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-stretch">
           {/* DIRECTION HERO BADGE */}
@@ -413,8 +484,8 @@ export const ScalpHero: React.FC = () => {
           </div>
         </div>
 
-        {/* ROW 2: TRADE PLAN CARD & RISK-REWARD LADDER */}
-        {dir !== 'NO_TRADE' && plannedEntry ? (
+        {/* ROW 2: TRADE PLAN CARD & RISK-REWARD LADDER (Only shown for actionable BUY/SELL signals) */}
+        {(dir === 'BUY' || dir === 'SELL') && plannedEntry ? (
           <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800/80 space-y-4">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
@@ -422,7 +493,7 @@ export const ScalpHero: React.FC = () => {
                 1M Scalp Trade Plan (Analytical Reference)
               </span>
               <span className="text-[11px] font-mono text-slate-400">
-                Risk: ${riskDist?.toFixed(2) ?? '—'} ({riskAtr?.toFixed(1) ?? '1.0'}x ATR)
+                Risk: ${riskDist != null ? formatSymbolPrice(symbol, riskDist) : '—'} ({riskAtr?.toFixed(1) ?? '1.0'}x ATR)
               </span>
             </div>
 
@@ -431,11 +502,11 @@ export const ScalpHero: React.FC = () => {
               <div className="p-2.5 rounded-lg bg-sky-950/30 border border-sky-500/30">
                 <div className="text-[10px] text-sky-400 font-bold uppercase tracking-wider">Entry Price</div>
                 <div className="text-base font-black font-mono text-sky-200 mt-0.5">
-                  ${plannedEntry.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  ${formatSymbolPrice(symbol, plannedEntry)}
                 </div>
-                {entryLow && entryHigh && (
+                {entryLow != null && entryHigh != null && (
                   <div className="text-[9px] text-sky-400/80 font-mono mt-0.5">
-                    Zone: ${entryLow.toFixed(0)} - ${entryHigh.toFixed(0)}
+                    Zone: ${formatSymbolPrice(symbol, entryLow)} - ${formatSymbolPrice(symbol, entryHigh)}
                   </div>
                 )}
               </div>
@@ -444,10 +515,12 @@ export const ScalpHero: React.FC = () => {
               <div className="p-2.5 rounded-lg bg-rose-950/30 border border-rose-500/30">
                 <div className="text-[10px] text-rose-400 font-bold uppercase tracking-wider">Stop Loss</div>
                 <div className="text-base font-black font-mono text-rose-200 mt-0.5">
-                  ${stopLoss?.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) ?? '—'}
+                  ${stopLoss != null ? formatSymbolPrice(symbol, stopLoss) : '—'}
                 </div>
                 <div className="text-[9px] text-rose-400/80 font-mono mt-0.5">
-                  -{riskDist?.toFixed(1) ?? '—'} (1.0R)
+                  {stopLoss != null
+                    ? `${stopLoss >= plannedEntry ? '+' : '-'}$${formatSymbolPrice(symbol, Math.abs(stopLoss - plannedEntry))} (1.0R)`
+                    : '—'}
                 </div>
               </div>
 
@@ -455,10 +528,12 @@ export const ScalpHero: React.FC = () => {
               <div className="p-2.5 rounded-lg bg-emerald-950/30 border border-emerald-500/30">
                 <div className="text-[10px] text-emerald-400 font-bold uppercase tracking-wider">TP 1 ({rr1.toFixed(1)}R)</div>
                 <div className="text-base font-black font-mono text-emerald-200 mt-0.5">
-                  ${tp1?.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) ?? '—'}
+                  ${tp1 != null ? formatSymbolPrice(symbol, tp1) : '—'}
                 </div>
                 <div className="text-[9px] text-emerald-400/80 font-mono mt-0.5">
-                  +${((tp1 ?? 0) - plannedEntry).toFixed(1)}
+                  {tp1 != null
+                    ? `${tp1 >= plannedEntry ? '+' : '-'}$${formatSymbolPrice(symbol, Math.abs(tp1 - plannedEntry))}`
+                    : '—'}
                 </div>
               </div>
 
@@ -466,10 +541,12 @@ export const ScalpHero: React.FC = () => {
               <div className="p-2.5 rounded-lg bg-emerald-950/40 border border-emerald-500/40">
                 <div className="text-[10px] text-emerald-300 font-bold uppercase tracking-wider">TP 2 ({rr2.toFixed(1)}R)</div>
                 <div className="text-base font-black font-mono text-emerald-100 mt-0.5">
-                  ${tp2?.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) ?? '—'}
+                  ${tp2 != null ? formatSymbolPrice(symbol, tp2) : '—'}
                 </div>
                 <div className="text-[9px] text-emerald-400/80 font-mono mt-0.5">
-                  +${((tp2 ?? 0) - plannedEntry).toFixed(1)}
+                  {tp2 != null
+                    ? `${tp2 >= plannedEntry ? '+' : '-'}$${formatSymbolPrice(symbol, Math.abs(tp2 - plannedEntry))}`
+                    : '—'}
                 </div>
               </div>
 
@@ -477,10 +554,12 @@ export const ScalpHero: React.FC = () => {
               <div className="p-2.5 rounded-lg bg-emerald-900/40 border border-emerald-400/50">
                 <div className="text-[10px] text-emerald-200 font-bold uppercase tracking-wider">TP 3 ({rr3.toFixed(1)}R)</div>
                 <div className="text-base font-black font-mono text-emerald-50 mt-0.5">
-                  ${tp3?.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) ?? '—'}
+                  ${tp3 != null ? formatSymbolPrice(symbol, tp3) : '—'}
                 </div>
                 <div className="text-[9px] text-emerald-300/80 font-mono mt-0.5">
-                  +${((tp3 ?? 0) - plannedEntry).toFixed(1)}
+                  {tp3 != null
+                    ? `${tp3 >= plannedEntry ? '+' : '-'}$${formatSymbolPrice(symbol, Math.abs(tp3 - plannedEntry))}`
+                    : '—'}
                 </div>
               </div>
             </div>
@@ -566,6 +645,11 @@ export const ScalpHero: React.FC = () => {
             </div>
 
             {/* 1. OVERVIEW TILES */}
+            {isDiagnosticsLoading && !scalpV2Diagnostics && (
+              <div className="p-8 text-center text-xs font-mono text-sky-400">
+                Running 1000-candle historical diagnostics for {symbol}...
+              </div>
+            )}
             {scalpV2Diagnostics && (
               <div className="space-y-4">
                 <div className="p-3.5 bg-slate-950 rounded-xl border border-slate-800 space-y-3">
@@ -590,21 +674,25 @@ export const ScalpHero: React.FC = () => {
                       <div className="text-sm font-black font-mono mt-1 text-emerald-400">
                         {scalpV2Diagnostics.direction_analysis.BUY?.sample_size_n ?? 0}B <span className="text-slate-500">/</span> <span className="text-rose-400">{scalpV2Diagnostics.direction_analysis.SELL?.sample_size_n ?? 0}S</span>
                       </div>
-                      <div className="text-[9px] text-slate-400 font-mono">WATCH: {scalpV2Diagnostics.dataset_candles - (scalpV2Diagnostics.direction_analysis.BUY?.sample_size_n ?? 0) - (scalpV2Diagnostics.direction_analysis.SELL?.sample_size_n ?? 0)}</div>
+                      <div className="text-[9px] text-slate-400 font-mono">
+                        {scalpV2Evaluation && scalpV2Evaluation.symbol === symbol
+                          ? `WATCH: ${scalpV2Evaluation.watch_states} | NO_TRADE: ${scalpV2Evaluation.no_trade_states}`
+                          : `Non-Actionable (Eval): ${Math.max(0, scalpV2Diagnostics.candles_evaluated - (scalpV2Diagnostics.direction_analysis.BUY?.sample_size_n ?? 0) - (scalpV2Diagnostics.direction_analysis.SELL?.sample_size_n ?? 0))}`}
+                      </div>
                     </div>
                     <div className="p-2.5 bg-slate-900/90 rounded-lg border border-slate-800">
                       <div className="text-[10px] text-slate-400 uppercase font-bold">TP1 Hit Rates</div>
                       <div className="text-xs font-black font-mono mt-1 text-sky-300">
-                        1C: {scalpV2Diagnostics.timing_analysis.tp1_within_1c > 0 ? ((scalpV2Diagnostics.timing_analysis.tp1_within_1c / scalpV2Diagnostics.total_signals) * 100).toFixed(1) : 0}% | 20C: {scalpV2Diagnostics.timing_analysis.tp1_within_20c > 0 ? ((scalpV2Diagnostics.timing_analysis.tp1_within_20c / scalpV2Diagnostics.total_signals) * 100).toFixed(1) : 0}%
+                        1C: {safePct(scalpV2Diagnostics.timing_analysis.tp1_within_1c, scalpV2Diagnostics.total_signals)}% | 20C: {safePct(scalpV2Diagnostics.timing_analysis.tp1_within_20c, scalpV2Diagnostics.total_signals)}%
                       </div>
-                      <div className="text-[9px] text-slate-400 font-mono">5C: {scalpV2Diagnostics.timing_analysis.tp1_within_5c > 0 ? ((scalpV2Diagnostics.timing_analysis.tp1_within_5c / scalpV2Diagnostics.total_signals) * 100).toFixed(1) : 0}%</div>
+                      <div className="text-[9px] text-slate-400 font-mono">5C: {safePct(scalpV2Diagnostics.timing_analysis.tp1_within_5c, scalpV2Diagnostics.total_signals)}%</div>
                     </div>
                     <div className="p-2.5 bg-slate-900/90 rounded-lg border border-slate-800">
                       <div className="text-[10px] text-slate-400 uppercase font-bold">Score Behavior</div>
                       <div className={`text-xs font-black mt-1 ${scalpV2Diagnostics.score_monotonicity.status === 'MONOTONIC' ? 'text-emerald-400' : 'text-amber-400'}`}>
                         {scalpV2Diagnostics.score_monotonicity.status}
                       </div>
-                      <div className="text-[9px] text-slate-400 font-mono">Coverage: {((scalpV2Diagnostics.classified_signals / Math.max(1, scalpV2Diagnostics.total_signals)) * 100).toFixed(0)}% ({scalpV2Diagnostics.unclassified_signals} unclass.)</div>
+                      <div className="text-[9px] text-slate-400 font-mono">Coverage: {safePct(scalpV2Diagnostics.classified_signals, scalpV2Diagnostics.total_signals, 0)}% ({scalpV2Diagnostics.unclassified_signals} unclass.)</div>
                     </div>
                   </div>
                 </div>
@@ -613,8 +701,12 @@ export const ScalpHero: React.FC = () => {
                 <div className="p-3.5 bg-slate-950 rounded-xl border border-slate-800 space-y-2">
                   <div className="flex items-center justify-between text-xs">
                     <span className="font-bold text-slate-300 uppercase tracking-wider">2. Setup Accounting & Reconciliation</span>
-                    <span className="text-[10px] font-mono text-emerald-400 bg-emerald-950/60 px-2 py-0.5 rounded border border-emerald-800/50">
-                      RECONCILED (100%)
+                    <span className={`text-[10px] font-mono px-2 py-0.5 rounded border ${
+                      scalpV2Diagnostics.setup_accounting.reconciliation_valid
+                        ? 'text-emerald-400 bg-emerald-950/60 border-emerald-800/50'
+                        : 'text-amber-400 bg-amber-950/60 border-amber-800/50'
+                    }`}>
+                      {scalpV2Diagnostics.setup_accounting.reconciliation_valid ? 'RECONCILED' : 'CHECK RECONCILIATION'}
                     </span>
                   </div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
@@ -719,12 +811,12 @@ export const ScalpHero: React.FC = () => {
                     <div className="p-2 bg-slate-900 rounded-lg border border-slate-800">
                       <div className="text-[10px] text-slate-400 font-bold">TP1 within 1C</div>
                       <div className="text-base font-black text-sky-300 mt-0.5">{scalpV2Diagnostics.timing_analysis.tp1_within_1c}</div>
-                      <div className="text-[9px] text-slate-500 font-mono">{((scalpV2Diagnostics.timing_analysis.tp1_within_1c / scalpV2Diagnostics.total_signals) * 100).toFixed(1)}% immediate</div>
+                      <div className="text-[9px] text-slate-500 font-mono">{safePct(scalpV2Diagnostics.timing_analysis.tp1_within_1c, scalpV2Diagnostics.total_signals)}% immediate</div>
                     </div>
                     <div className="p-2 bg-slate-900 rounded-lg border border-slate-800">
                       <div className="text-[10px] text-slate-400 font-bold">TP1 within 5C</div>
                       <div className="text-base font-black text-sky-300 mt-0.5">{scalpV2Diagnostics.timing_analysis.tp1_within_5c}</div>
-                      <div className="text-[9px] text-slate-500 font-mono">{((scalpV2Diagnostics.timing_analysis.tp1_within_5c / scalpV2Diagnostics.total_signals) * 100).toFixed(1)}% within 5m</div>
+                      <div className="text-[9px] text-slate-500 font-mono">{safePct(scalpV2Diagnostics.timing_analysis.tp1_within_5c, scalpV2Diagnostics.total_signals)}% within 5m</div>
                     </div>
                     <div className="p-2 bg-slate-900 rounded-lg border border-slate-800">
                       <div className="text-[10px] text-slate-400 font-bold">Avg Candles to TP1</div>
@@ -875,41 +967,108 @@ export const ScalpHero: React.FC = () => {
       {/* COMPARE MODAL */}
       {showCompareModal && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-2xl w-full p-6 shadow-2xl space-y-4">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-2xl w-full p-5 sm:p-6 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="text-base font-black text-white flex items-center gap-2">
                 <GitCompare className="w-5 h-5 text-sky-400" />
-                SCALP Strategy Comparison — V1 vs V2 Side-by-Side
+                SCALP Strategy Comparison — V1 vs V2 ({scalpComparison?.symbol || symbol})
               </h3>
               <button onClick={() => setShowCompareModal(false)} className="text-slate-400 hover:text-white font-bold">✕</button>
             </div>
 
-            <div className="grid grid-cols-2 gap-4">
-              {/* V1 COLUMN */}
-              <div className="p-4 bg-slate-950 rounded-xl border border-slate-800 space-y-3">
-                <div className="font-black text-slate-200 text-sm border-b border-slate-800 pb-2">SCALP V1 (Baseline)</div>
-                <div className="text-xs space-y-1.5">
-                  <div className="flex justify-between"><span className="text-slate-400">Direction:</span> <span className="font-bold text-slate-200">{confirmedScalpSignal?.direction ?? 'NO_TRADE'}</span></div>
-                  <div className="flex justify-between"><span className="text-slate-400">Alignment Score:</span> <span className="font-mono text-slate-200">{confirmedScalpSignal?.score_breakdown?.normalised_score?.toFixed(0) ?? '—'}/100</span></div>
-                  <div className="flex justify-between"><span className="text-slate-400">Design Model:</span> <span className="text-slate-300">Strict Multi-Factor</span></div>
-                  <div className="flex justify-between"><span className="text-slate-400">TP1 / TP2 / TP3:</span> <span className="font-mono text-slate-300">1.25R / 2.0R / 3.0R</span></div>
-                </div>
+            {isCompareLoading && !scalpComparison ? (
+              <div className="py-8 text-center text-xs font-mono text-sky-400">
+                Fetching live V1 vs V2 comparison for {symbol}...
               </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                {/* V1 COLUMN */}
+                <div className="p-4 bg-slate-950 rounded-xl border border-slate-800 space-y-3">
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                    <span className="font-black text-slate-200 text-sm">SCALP V1 (Baseline)</span>
+                    <span className="text-[10px] font-mono text-slate-400">
+                      {scalpComparison?.v1?.version || confirmedScalpSignal?.strategy_version || '—'}
+                    </span>
+                  </div>
+                  <div className="text-xs space-y-1.5 font-mono">
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">Direction:</span>
+                      <span className="font-bold text-slate-200">
+                        {scalpComparison?.v1?.direction ?? confirmedScalpSignal?.direction ?? 'NO_TRADE'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">Alignment Score:</span>
+                      <span className="text-slate-200">
+                        {(scalpComparison?.v1?.score ?? confirmedScalpSignal?.score_breakdown?.normalised_score)?.toFixed(0) ?? '—'}/100
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">Net Score:</span>
+                      <span className="text-slate-300">
+                        {scalpComparison?.v1?.net_score?.toFixed(1) ?? confirmedScalpSignal?.score_breakdown?.net_score?.toFixed(1) ?? '—'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">TP1 / TP2 / TP3:</span>
+                      <span className="text-slate-300">
+                        {(scalpComparison?.v1?.trade_plan?.rr_tp1 ?? confirmedScalpSignal?.trade_plan?.rr_tp1) != null
+                          ? `${(scalpComparison?.v1?.trade_plan?.rr_tp1 ?? confirmedScalpSignal?.trade_plan?.rr_tp1)?.toFixed(2)}R / ${(scalpComparison?.v1?.trade_plan?.rr_tp2 ?? confirmedScalpSignal?.trade_plan?.rr_tp2 ?? 0).toFixed(2)}R / ${(scalpComparison?.v1?.trade_plan?.rr_tp3 ?? confirmedScalpSignal?.trade_plan?.rr_tp3 ?? 0).toFixed(2)}R`
+                          : '—'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
 
-              {/* V2 COLUMN */}
-              <div className="p-4 bg-slate-950 rounded-xl border border-sky-500/30 space-y-3">
-                <div className="font-black text-sky-400 text-sm border-b border-slate-800 pb-2">SCALP V2 (Higher Frequency)</div>
-                <div className="text-xs space-y-1.5">
-                  <div className="flex justify-between"><span className="text-slate-400">Direction:</span> <span className="font-bold text-sky-300">{confirmedScalpV2Signal?.direction ?? 'NO_TRADE'}</span></div>
-                  <div className="flex justify-between"><span className="text-slate-400">Alignment Score:</span> <span className="font-mono text-sky-300">{confirmedScalpV2Signal?.alignment_score?.toFixed(0) ?? '—'}/100</span></div>
-                  <div className="flex justify-between"><span className="text-slate-400">Setup Pattern:</span> <span className="text-purple-400 font-bold">{confirmedScalpV2Signal?.setup_type.replace('_', ' ') ?? 'NONE'}</span></div>
-                  <div className="flex justify-between"><span className="text-slate-400">TP1 / TP2 / TP3:</span> <span className="font-mono text-slate-300">1.0R / 1.5R / 2.0R</span></div>
+                {/* V2 COLUMN */}
+                <div className="p-4 bg-slate-950 rounded-xl border border-sky-500/30 space-y-3">
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                    <span className="font-black text-sky-400 text-sm">SCALP V2 (Higher Frequency)</span>
+                    <span className="text-[10px] font-mono text-slate-400">
+                      {scalpComparison?.v2?.version || confirmedScalpV2Signal?.strategy_version || '—'}
+                    </span>
+                  </div>
+                  <div className="text-xs space-y-1.5 font-mono">
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">Direction / State:</span>
+                      <span className="font-bold text-sky-300">
+                        {scalpComparison?.v2?.direction ?? confirmedScalpV2Signal?.direction ?? 'NO_TRADE'}
+                        {scalpComparison?.v2?.trade_state ? ` (${scalpComparison.v2.trade_state})` : ''}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">Alignment Score:</span>
+                      <span className="text-sky-300">
+                        {(scalpComparison?.v2?.alignment_score ?? confirmedScalpV2Signal?.alignment_score)?.toFixed(0) ?? '—'}/100
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">Setup Pattern:</span>
+                      <span className="text-purple-400 font-bold">
+                        {(scalpComparison?.v2?.setup_type ?? confirmedScalpV2Signal?.setup_type ?? 'NONE').replace('_', ' ')}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">TP1 / TP2 / TP3:</span>
+                      <span className="text-slate-300">
+                        {(scalpComparison?.v2?.take_profits?.rr_tp1 ?? confirmedScalpV2Signal?.take_profits?.rr_tp1) != null
+                          ? `${(scalpComparison?.v2?.take_profits?.rr_tp1 ?? confirmedScalpV2Signal?.take_profits?.rr_tp1)?.toFixed(2)}R / ${(scalpComparison?.v2?.take_profits?.rr_tp2 ?? confirmedScalpV2Signal?.take_profits?.rr_tp2 ?? 0).toFixed(2)}R / ${(scalpComparison?.v2?.take_profits?.rr_tp3 ?? confirmedScalpV2Signal?.take_profits?.rr_tp3 ?? 0).toFixed(2)}R`
+                          : '—'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">24h V2 Signals:</span>
+                      <span className="text-slate-200">
+                        {scalpComparison?.v2?.frequency_signals_last_24h ?? scalpV2Stats?.signals_last_24_hours ?? '—'}
+                      </span>
+                    </div>
+                  </div>
                 </div>
               </div>
-            </div>
+            )}
 
             <div className="text-[11px] text-slate-400 text-center italic">
-              Objective side-by-side research comparison. No subjective winner declared.
+              Objective side-by-side comparison evaluated on identical 1m/5m/15m candles without state mutation.
             </div>
           </div>
         </div>

@@ -65,10 +65,11 @@ if (typeof window !== 'undefined') {
 
 export async function fetchScalpSignal(
   symbol: string = 'BTCUSDT',
-  includePreview: boolean = true
+  includePreview: boolean = true,
+  signal?: AbortSignal
 ): Promise<ScalpResponse> {
   const url = `${API_BASE}/scalp?symbol=${encodeURIComponent(symbol)}&include_preview=${includePreview}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch scalp signal: ${response.statusText}`);
   }
@@ -77,10 +78,11 @@ export async function fetchScalpSignal(
 
 export async function fetchScalpV2Signal(
   symbol: string = 'BTCUSDT',
-  includePreview: boolean = true
+  includePreview: boolean = true,
+  signal?: AbortSignal
 ): Promise<ScalpV2Response> {
   const url = `${API_BASE}/scalp-v2?symbol=${encodeURIComponent(symbol)}&include_preview=${includePreview}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch scalp v2 signal: ${response.statusText}`);
   }
@@ -88,10 +90,11 @@ export async function fetchScalpV2Signal(
 }
 
 export async function fetchScalpV2Stats(
-  symbol: string = 'BTCUSDT'
+  symbol: string = 'BTCUSDT',
+  signal?: AbortSignal
 ): Promise<ScalpV2StatsResponse> {
   const url = `${API_BASE}/scalp-v2/stats?symbol=${encodeURIComponent(symbol)}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch scalp v2 stats: ${response.statusText}`);
   }
@@ -100,10 +103,11 @@ export async function fetchScalpV2Stats(
 
 export async function fetchScalpV2History(
   symbol: string = 'BTCUSDT',
-  limit: number = 50
+  limit: number = 50,
+  signal?: AbortSignal
 ): Promise<ScalpV2HistoryItem[]> {
   const url = `${API_BASE}/scalp-v2/history?symbol=${encodeURIComponent(symbol)}&limit=${limit}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch scalp v2 history: ${response.statusText}`);
   }
@@ -111,10 +115,11 @@ export async function fetchScalpV2History(
 }
 
 export async function fetchScalpComparison(
-  symbol: string = 'BTCUSDT'
+  symbol: string = 'BTCUSDT',
+  signal?: AbortSignal
 ): Promise<ScalpComparisonResponse> {
   const url = `${API_BASE}/scalp/compare?symbol=${encodeURIComponent(symbol)}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch scalp comparison: ${response.statusText}`);
   }
@@ -123,10 +128,11 @@ export async function fetchScalpComparison(
 
 export async function fetchScalpV2Evaluation(
   symbol: string = 'BTCUSDT',
-  limit: number = 1000
+  limit: number = 1000,
+  signal?: AbortSignal
 ): Promise<ScalpV2EvaluationReport> {
   const url = `${API_BASE}/scalp-v2/evaluation?symbol=${encodeURIComponent(symbol)}&limit=${limit}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch scalp v2 evaluation: ${response.statusText}`);
   }
@@ -135,10 +141,11 @@ export async function fetchScalpV2Evaluation(
 
 export async function fetchScalpV2Diagnostics(
   symbol: string = 'BTCUSDT',
-  limit: number = 1000
+  limit: number = 1000,
+  signal?: AbortSignal
 ): Promise<ScalpV2DiagnosticReport> {
   const url = `${API_BASE}/scalp-v2/diagnostics?symbol=${encodeURIComponent(symbol)}&limit=${limit}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch scalp v2 diagnostics: ${response.statusText}`);
   }
@@ -149,19 +156,20 @@ export async function fetchScalpV2Diagnostics(
 export async function fetchHistoricalKlines(
   symbol: string = 'BTCUSDT',
   timeframe: Timeframe = '15m',
-  limit: number = 300
+  limit: number = 300,
+  signal?: AbortSignal
 ): Promise<Candle[]> {
   const url = `${API_BASE}/market/klines?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&limit=${limit}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch historical klines: ${response.statusText}`);
   }
   return response.json();
 }
 
-export async function fetchTicker(symbol: string = 'BTCUSDT'): Promise<Ticker> {
+export async function fetchTicker(symbol: string = 'BTCUSDT', signal?: AbortSignal): Promise<Ticker> {
   const url = `${API_BASE}/market/ticker?symbol=${encodeURIComponent(symbol)}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch ticker: ${response.statusText}`);
   }
@@ -170,10 +178,11 @@ export async function fetchTicker(symbol: string = 'BTCUSDT'): Promise<Ticker> {
 
 export async function fetchMarketStatus(
   symbol: string = 'BTCUSDT',
-  timeframe: Timeframe = '15m'
+  timeframe: Timeframe = '15m',
+  signal?: AbortSignal
 ): Promise<MarketConnectionStatus> {
   const url = `${API_BASE}/market/status?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch market status: ${response.statusText}`);
   }
@@ -183,7 +192,8 @@ export async function fetchMarketStatus(
 export async function fetchIndicators(
   symbol: string = 'BTCUSDT',
   timeframe: Timeframe = '15m',
-  includeRealtime: boolean = true
+  includeRealtime: boolean = true,
+  signal?: AbortSignal
 ): Promise<{
   symbol: string;
   timeframe: string;
@@ -194,7 +204,7 @@ export async function fetchIndicators(
   calculation_timestamp: number;
 }> {
   const url = `${API_BASE}/analysis/indicators?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&include_realtime=${includeRealtime}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch indicators: ${response.statusText}`);
   }
@@ -204,10 +214,11 @@ export async function fetchIndicators(
 export async function fetchIndicatorHistory(
   symbol: string = 'BTCUSDT',
   timeframe: Timeframe = '15m',
-  limit: number = 300
+  limit: number = 300,
+  signal?: AbortSignal
 ): Promise<IndicatorHistoryPoint[]> {
   const url = `${API_BASE}/analysis/indicators/history?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&limit=${limit}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch indicator history: ${response.statusText}`);
   }
@@ -217,7 +228,8 @@ export async function fetchIndicatorHistory(
 export async function fetchRegime(
   symbol: string = 'BTCUSDT',
   timeframe: Timeframe = '15m',
-  includeRealtime: boolean = true
+  includeRealtime: boolean = true,
+  signal?: AbortSignal
 ): Promise<{
   symbol: string;
   timeframe: string;
@@ -227,7 +239,7 @@ export async function fetchRegime(
   calculation_timestamp: number;
 }> {
   const url = `${API_BASE}/analysis/regime?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&include_realtime=${includeRealtime}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch regime: ${response.statusText}`);
   }
@@ -237,7 +249,8 @@ export async function fetchRegime(
 export async function fetchStructure(
   symbol: string = 'BTCUSDT',
   timeframe: Timeframe = '15m',
-  includeRealtime: boolean = true
+  includeRealtime: boolean = true,
+  signal?: AbortSignal
 ): Promise<{
   symbol: string;
   timeframe: string;
@@ -247,7 +260,7 @@ export async function fetchStructure(
   calculation_timestamp: number;
 }> {
   const url = `${API_BASE}/analysis/structure?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&include_realtime=${includeRealtime}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch structure: ${response.statusText}`);
   }
@@ -257,7 +270,8 @@ export async function fetchStructure(
 export async function fetchSignal(
   symbol: string = 'BTCUSDT',
   timeframe: Timeframe = '15m',
-  includeRealtime: boolean = true
+  includeRealtime: boolean = true,
+  signal?: AbortSignal
 ): Promise<{
   symbol: string;
   timeframe: string;
@@ -267,7 +281,7 @@ export async function fetchSignal(
   calculation_timestamp: number;
 }> {
   const url = `${API_BASE}/analysis/signal?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&include_realtime=${includeRealtime}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch research signal: ${response.statusText}`);
   }
@@ -277,10 +291,11 @@ export async function fetchSignal(
 export async function fetchSignalHistory(
   symbol: string = 'BTCUSDT',
   timeframe: Timeframe = '15m',
-  limit: number = 50
+  limit: number = 50,
+  signal?: AbortSignal
 ): Promise<ResearchSignal[]> {
   const url = `${API_BASE}/analysis/signal/history?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&limit=${limit}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch signal history: ${response.statusText}`);
   }
@@ -509,36 +524,47 @@ export async function fetchBacktestSignals(runId: string, limit: number = 100): 
 // Phase 10 Trade Decision API Methods
 // ==========================================
 
-export async function fetchTradeDecision(
-  symbol: string = 'BTCUSDT',
-  timeframe: Timeframe = '15m',
-  includeRealtime: boolean = true,
-  strategyContextId: string = 'EXP_A2_PULLBACK_VWAP'
-): Promise<{
+export interface TradeDecisionApiResponse {
   symbol: string;
   timeframe: string;
   quality: MarketDataQuality;
   confirmed_decision: TradePlan;
-  realtime_decision: TradePlan | null;
-  multi_strategy_decisions: MultiStrategyTradeDecisions;
+  realtime_preview: TradePlan | null;
+  multi_strategy: MultiStrategyTradeDecisions;
   calculation_timestamp: number;
-}> {
+}
+
+export async function fetchTradeDecision(
+  symbol: string = 'BTCUSDT',
+  timeframe: Timeframe = '15m',
+  includeRealtime: boolean = true,
+  strategyContextId: string = 'EXP_A2_PULLBACK_VWAP',
+  signal?: AbortSignal
+): Promise<TradeDecisionApiResponse> {
   const url = `${API_BASE}/trade-decision?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&include_realtime=${includeRealtime}&strategy_context_id=${encodeURIComponent(strategyContextId)}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch trade decision: ${response.statusText}`);
   }
-  return response.json();
+  const payload = await response.json();
+  if (!payload || !payload.confirmed_decision || !payload.multi_strategy) {
+    throw new Error('Invalid trade decision response payload');
+  }
+  return {
+    ...payload,
+    realtime_preview: payload.realtime_preview ?? null,
+  };
 }
 
 export async function fetchTradeDecisionHistory(
   symbol: string = 'BTCUSDT',
   timeframe: Timeframe = '15m',
   strategyContextId: string = 'EXP_A2_PULLBACK_VWAP',
-  limit: number = 50
+  limit: number = 50,
+  signal?: AbortSignal
 ): Promise<TradePlan[]> {
   const url = `${API_BASE}/trade-decision/history?symbol=${encodeURIComponent(symbol)}&timeframe=${encodeURIComponent(timeframe)}&strategy_context_id=${encodeURIComponent(strategyContextId)}&limit=${limit}`;
-  const response = await fetch(url);
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch trade decision history: ${response.statusText}`);
   }
@@ -563,8 +589,8 @@ export async function fetchTradeDecisionExplain(
 // ----------------------------------------------------
 // Phase 12: Trading Profiles API
 // ----------------------------------------------------
-export async function fetchTradingProfiles(): Promise<any[]> {
-  const response = await fetch(`${API_BASE}/profiles`);
+export async function fetchTradingProfiles(signal?: AbortSignal): Promise<any[]> {
+  const response = await fetch(`${API_BASE}/profiles`, { signal });
   if (!response.ok) {
     throw new Error(`Failed to fetch trading profiles: ${response.statusText}`);
   }
@@ -574,10 +600,12 @@ export async function fetchTradingProfiles(): Promise<any[]> {
 export async function fetchProfileContext(
   profileId: string = 'SCALP_1M_V1',
   symbol: string = 'BTCUSDT',
-  strategyId: string = 'EXP_A2_PULLBACK_VWAP'
+  strategyId: string = 'EXP_A2_PULLBACK_VWAP',
+  signal?: AbortSignal
 ): Promise<any> {
   const response = await fetch(
-    `${API_BASE}/profiles/${encodeURIComponent(profileId)}/context?symbol=${encodeURIComponent(symbol)}&strategy_id=${encodeURIComponent(strategyId)}`
+    `${API_BASE}/profiles/${encodeURIComponent(profileId)}/context?symbol=${encodeURIComponent(symbol)}&strategy_id=${encodeURIComponent(strategyId)}`,
+    { signal }
   );
   if (!response.ok) {
     throw new Error(`Failed to fetch profile context: ${response.statusText}`);
@@ -587,10 +615,12 @@ export async function fetchProfileContext(
 
 export async function fetchProfileMetrics(
   profileId: string = 'SCALP_1M_V1',
-  symbol: string = 'BTCUSDT'
+  symbol: string = 'BTCUSDT',
+  signal?: AbortSignal
 ): Promise<any> {
   const response = await fetch(
-    `${API_BASE}/profiles/${encodeURIComponent(profileId)}/metrics?symbol=${encodeURIComponent(symbol)}`
+    `${API_BASE}/profiles/${encodeURIComponent(profileId)}/metrics?symbol=${encodeURIComponent(symbol)}`,
+    { signal }
   );
   if (!response.ok) {
     throw new Error(`Failed to fetch profile metrics: ${response.statusText}`);
@@ -599,10 +629,12 @@ export async function fetchProfileMetrics(
 }
 
 export async function fetchProfileComparison(
-  symbol: string = 'BTCUSDT'
+  symbol: string = 'BTCUSDT',
+  signal?: AbortSignal
 ): Promise<any> {
   const response = await fetch(
-    `${API_BASE}/profiles/compare?symbol=${encodeURIComponent(symbol)}`
+    `${API_BASE}/profiles/compare?symbol=${encodeURIComponent(symbol)}`,
+    { signal }
   );
   if (!response.ok) {
     throw new Error(`Failed to fetch profile comparison: ${response.statusText}`);

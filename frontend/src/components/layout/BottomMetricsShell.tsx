@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { Activity, Compass, GitBranch, Zap, History, Shield, Database, PlayCircle, Target, FlaskConical, Radio, Layers } from 'lucide-react';
 import { useMarketStore } from '../../stores/marketStore';
 import { IndicatorPanel } from '../indicators/IndicatorPanel';
@@ -17,7 +18,9 @@ type Tab = 'decision' | 'profiles' | 'signal' | 'backtest' | 'forensics' | 'stra
 
 export const BottomMetricsShell: React.FC = () => {
   const [activeTab, setActiveTab] = useState<Tab>('decision');
-  const { symbol, timeframe } = useMarketStore();
+  const { symbol, timeframe } = useMarketStore(
+    useShallow((s) => ({ symbol: s.symbol, timeframe: s.timeframe }))
+  );
 
   return (
     <div className="bg-surface-card rounded-lg border border-border flex flex-col overflow-hidden select-none">

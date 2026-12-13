@@ -19,8 +19,9 @@ import {
   Time,
 } from 'lightweight-charts';
 import { useMarketStore } from '../../stores/marketStore';
+import { useShallow } from 'zustand/react/shallow';
 import { TimeframeSelector } from './TimeframeSelector';
-import { RefreshCw, ZoomIn, ZoomOut, Maximize2, Layers } from 'lucide-react';
+import { RefreshCw, ZoomIn, ZoomOut, Maximize2, Layers, AlertTriangle } from 'lucide-react';
 
 const DEFAULT_BAR_SPACING = 6;
 
@@ -31,8 +32,14 @@ export const TradingViewChart: React.FC = () => {
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
   const markersPluginRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
 
-  // Track if chart has performed initial fit
+  // Track if chart has performed initial fit & incremental candle stream state
   const hasFittedRef = useRef<boolean>(false);
+  const seriesSyncMetaRef = useRef<{
+    key: string;
+    length: number;
+    firstTime: number | null;
+    lastTime: number | null;
+  }>({ key: '', length: 0, firstTime: null, lastTime: null });
 
   // Overlay Series Refs
   const ema9SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
@@ -53,6 +60,7 @@ export const TradingViewChart: React.FC = () => {
     symbol,
     timeframe,
     isLoading,
+    error,
     indicatorHistory,
     confirmedStructure,
     signalHistory,
@@ -68,7 +76,30 @@ export const TradingViewChart: React.FC = () => {
     toggleCleanChart,
     toggleOverlay,
     loadHistoricalData,
-  } = useMarketStore();
+  } = useMarketStore(
+    useShallow((s) => ({
+      candles: s.candles,
+      symbol: s.symbol,
+      timeframe: s.timeframe,
+      isLoading: s.isLoading,
+      error: s.error,
+      indicatorHistory: s.indicatorHistory,
+      confirmedStructure: s.confirmedStructure,
+      signalHistory: s.signalHistory,
+      confirmedSignal: s.confirmedSignal,
+      confirmedTradeDecision: s.confirmedTradeDecision,
+      realtimeTradeDecision: s.realtimeTradeDecision,
+      confirmedScalpSignal: s.confirmedScalpSignal,
+      confirmedScalpV2Signal: s.confirmedScalpV2Signal,
+      selectedScalpStrategy: s.selectedScalpStrategy,
+      selectedProfileId: s.selectedProfileId,
+      chartOverlays: s.chartOverlays,
+      cleanChart: s.cleanChart,
+      toggleCleanChart: s.toggleCleanChart,
+      toggleOverlay: s.toggleOverlay,
+      loadHistoricalData: s.loadHistoricalData,
+    }))
+  );
 
   const isScalpProfile = selectedProfileId === 'SCALP_1M_V1' || timeframe === '1m';
 
@@ -91,6 +122,8 @@ export const TradingViewChart: React.FC = () => {
     }
     return DEFAULT_BAR_SPACING;
   });
+  const barSpacingRef = useRef<number>(barSpacing);
+  barSpacingRef.current = barSpacing;
 
   const [showMobileOverlays, setShowMobileOverlays] = useState<boolean>(false);
 
@@ -299,9 +332,63 @@ export const TradingViewChart: React.FC = () => {
     };
   }, []);
 
-  // Update Candles and Volume
+  // Update Candles and Volume incrementally on live WebSocket ticks, using full setData only on reload/switch
   useEffect(() => {
-    if (!candleSeriesRef.current || !volumeSeriesRef.current || candles.length === 0) return;
+    if (!candleSeriesRef.current || !volumeSeriesRef.current) return;
+
+    const currentKey = `${symbol}:${timeframe}`;
+    if (candles.length === 0) {
+      if (seriesSyncMetaRef.current.length > 0 || seriesSyncMetaRef.current.key !== currentKey) {
+        candleSeriesRef.current.setData([]);
+        volumeSeriesRef.current.setData([]);
+        seriesSyncMetaRef.current = { key: currentKey, length: 0, firstTime: null, lastTime: null };
+        hasFittedRef.current = false;
+      }
+      return;
+    }
+
+    const firstRaw = candles[0];
+    const lastRaw = candles[candles.length - 1];
+    const firstTimeSec = firstRaw?.timestamp ? Math.floor(firstRaw.timestamp / 1000) : null;
+    const lastTimeSec = lastRaw?.timestamp ? Math.floor(lastRaw.timestamp / 1000) : null;
+    const prev = seriesSyncMetaRef.current;
+
+    const isSameStream = prev.key === currentKey && prev.length > 0 && lastTimeSec !== null;
+    const isTickUpdate =
+      isSameStream &&
+      candles.length === prev.length &&
+      firstTimeSec === prev.firstTime &&
+      prev.lastTime !== null &&
+      lastTimeSec >= prev.lastTime;
+    const isSingleAppend =
+      isSameStream &&
+      candles.length === prev.length + 1 &&
+      candles.length <= 500 &&
+      firstTimeSec === prev.firstTime &&
+      prev.lastTime !== null &&
+      lastTimeSec > prev.lastTime;
+
+    // Fast incremental updates preserve Lightweight Charts' <= 500-bar bound; once the window rolls
+    // (firstTimeSec shifts at 500 bars), fall through to setData() so head bars are trimmed from memory.
+    if ((isTickUpdate || isSingleAppend) && lastRaw && !isNaN(lastRaw.open) && !isNaN(lastRaw.high) && !isNaN(lastRaw.low) && !isNaN(lastRaw.close)) {
+      const open = Number(lastRaw.open);
+      const close = Number(lastRaw.close);
+      const time = lastTimeSec as UTCTimestamp;
+      candleSeriesRef.current.update({
+        time,
+        open,
+        high: Math.max(Number(lastRaw.high), open, close),
+        low: Math.min(Number(lastRaw.low), open, close),
+        close,
+      });
+      volumeSeriesRef.current.update({
+        time,
+        value: Number(lastRaw.volume) || 0,
+        color: close >= open ? 'rgba(0, 230, 118, 0.4)' : 'rgba(255, 59, 48, 0.4)',
+      });
+      seriesSyncMetaRef.current = { key: currentKey, length: candles.length, firstTime: firstTimeSec, lastTime: lastTimeSec };
+      return;
+    }
 
     const validCandles = candles
       .filter((c) => c && c.timestamp && !isNaN(c.open) && !isNaN(c.high) && !isNaN(c.low) && !isNaN(c.close))
@@ -341,14 +428,20 @@ export const TradingViewChart: React.FC = () => {
     if (uniqueCandles.length > 0) {
       candleSeriesRef.current.setData(uniqueCandles);
       volumeSeriesRef.current.setData(formattedVolume);
+      seriesSyncMetaRef.current = {
+        key: currentKey,
+        length: candles.length,
+        firstTime: firstTimeSec,
+        lastTime: lastTimeSec,
+      };
 
-      if (chartRef.current && !hasFittedRef.current) {
+      if (chartRef.current && (!hasFittedRef.current || prev.key !== currentKey)) {
         hasFittedRef.current = true;
         chartRef.current.timeScale().fitContent();
-        chartRef.current.timeScale().applyOptions({ barSpacing });
+        chartRef.current.timeScale().applyOptions({ barSpacing: barSpacingRef.current });
       }
     }
-  }, [candles]);
+  }, [candles, symbol, timeframe]);
 
   // Update Overlay Indicator Series
   useEffect(() => {
@@ -419,7 +512,7 @@ export const TradingViewChart: React.FC = () => {
   useEffect(() => {
     if (!candleSeriesRef.current) return;
 
-    // Clear existing structure price lines
+    // Clear existing structure and trade-plan price lines
     priceLinesRef.current.forEach((pl) => {
       try {
         candleSeriesRef.current?.removePriceLine(pl);
@@ -427,59 +520,59 @@ export const TradingViewChart: React.FC = () => {
     });
     priceLinesRef.current = [];
 
-    if (!confirmedStructure) return;
-
-    // 1. Swings Overlay (Active Structural High & Low)
-    if (!cleanChart && chartOverlays.swings) {
-      if (confirmedStructure.active_structural_high) {
-        const shLine = candleSeriesRef.current.createPriceLine({
-          price: confirmedStructure.active_structural_high.price,
-          color: '#10b981',
-          lineWidth: 1,
-          lineStyle: 1, // Dotted
-          axisLabelVisible: true,
-          title: 'STR-HIGH',
-        });
-        priceLinesRef.current.push(shLine);
+    if (confirmedStructure) {
+      // 1. Swings Overlay (Active Structural High & Low)
+      if (!cleanChart && chartOverlays.swings) {
+        if (confirmedStructure.active_structural_high) {
+          const shLine = candleSeriesRef.current.createPriceLine({
+            price: confirmedStructure.active_structural_high.price,
+            color: '#10b981',
+            lineWidth: 1,
+            lineStyle: 1, // Dotted
+            axisLabelVisible: true,
+            title: 'STR-HIGH',
+          });
+          priceLinesRef.current.push(shLine);
+        }
+        if (confirmedStructure.active_structural_low) {
+          const slLine = candleSeriesRef.current.createPriceLine({
+            price: confirmedStructure.active_structural_low.price,
+            color: '#f43f5e',
+            lineWidth: 1,
+            lineStyle: 1,
+            axisLabelVisible: true,
+            title: 'STR-LOW',
+          });
+          priceLinesRef.current.push(slLine);
+        }
       }
-      if (confirmedStructure.active_structural_low) {
-        const slLine = candleSeriesRef.current.createPriceLine({
-          price: confirmedStructure.active_structural_low.price,
-          color: '#f43f5e',
-          lineWidth: 1,
-          lineStyle: 1,
-          axisLabelVisible: true,
-          title: 'STR-LOW',
+
+      // 2. Support / Resistance Zones Overlay
+      if (!cleanChart && chartOverlays.zones) {
+        confirmedStructure.resistance_zones.slice(0, 2).forEach((rz) => {
+          const resLine = candleSeriesRef.current?.createPriceLine({
+            price: rz.price_center,
+            color: 'rgba(244, 63, 94, 0.7)',
+            lineWidth: 1,
+            lineStyle: 2, // Dashed
+            axisLabelVisible: true,
+            title: `RES (${rz.touch_count})`,
+          });
+          if (resLine) priceLinesRef.current.push(resLine);
         });
-        priceLinesRef.current.push(slLine);
+
+        confirmedStructure.support_zones.slice(0, 2).forEach((sz) => {
+          const supLine = candleSeriesRef.current?.createPriceLine({
+            price: sz.price_center,
+            color: 'rgba(16, 185, 129, 0.7)',
+            lineWidth: 1,
+            lineStyle: 2,
+            axisLabelVisible: true,
+            title: `SUP (${sz.touch_count})`,
+          });
+          if (supLine) priceLinesRef.current.push(supLine);
+        });
       }
-    }
-
-    // 2. Support / Resistance Zones Overlay
-    if (!cleanChart && chartOverlays.zones) {
-      confirmedStructure.resistance_zones.slice(0, 2).forEach((rz) => {
-        const resLine = candleSeriesRef.current?.createPriceLine({
-          price: rz.price_center,
-          color: 'rgba(244, 63, 94, 0.7)',
-          lineWidth: 1,
-          lineStyle: 2, // Dashed
-          axisLabelVisible: true,
-          title: `RES (${rz.touch_count})`,
-        });
-        if (resLine) priceLinesRef.current.push(resLine);
-      });
-
-      confirmedStructure.support_zones.slice(0, 2).forEach((sz) => {
-        const supLine = candleSeriesRef.current?.createPriceLine({
-          price: sz.price_center,
-          color: 'rgba(16, 185, 129, 0.7)',
-          lineWidth: 1,
-          lineStyle: 2,
-          axisLabelVisible: true,
-          title: `SUP (${sz.touch_count})`,
-        });
-        if (supLine) priceLinesRef.current.push(supLine);
-      });
     }
 
     // Phase 10 & Phase 13A/B: Trade Plan Price Lines (Entry Zone, Stop Loss, TP1, TP2, TP3)
@@ -1063,7 +1156,15 @@ export const TradingViewChart: React.FC = () => {
 
         {!isLoading && candles.length === 0 && (
           <div className="absolute inset-0 bg-background z-20 flex flex-col items-center justify-center gap-3 p-4 text-center">
-            <span className="text-xs font-mono text-slate-400">No candle data received for {symbol} ({timeframe}).</span>
+            {error ? (
+              <div className="flex flex-col items-center gap-1.5 text-rose-400">
+                <AlertTriangle className="w-5 h-5" />
+                <span className="text-xs font-mono font-bold">Market Data Error ({symbol} {timeframe})</span>
+                <span className="text-[11px] font-mono text-rose-300/90 max-w-md">{error}</span>
+              </div>
+            ) : (
+              <span className="text-xs font-mono text-slate-400">No candle data received for {symbol} ({timeframe}).</span>
+            )}
             <button
               onClick={() => loadHistoricalData()}
               className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-mono text-xs font-bold shadow-lg shadow-indigo-600/30 flex items-center gap-1.5"

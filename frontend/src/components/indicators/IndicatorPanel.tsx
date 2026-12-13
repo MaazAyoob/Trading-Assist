@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { Activity, Lock, Eye } from 'lucide-react';
 import { useMarketStore } from '../../stores/marketStore';
 import { TrendIndicators } from './TrendIndicators';
@@ -8,7 +9,15 @@ import { VolumeIndicators } from './VolumeIndicators';
 import { DataQualityBadge } from './DataQualityBadge';
 
 export const IndicatorPanel: React.FC = () => {
-  const { symbol, timeframe, confirmedSnapshot, realtimeSnapshot, quality } = useMarketStore();
+  const { symbol, timeframe, confirmedSnapshot, realtimeSnapshot, quality } = useMarketStore(
+    useShallow((s) => ({
+      symbol: s.symbol,
+      timeframe: s.timeframe,
+      confirmedSnapshot: s.confirmedSnapshot,
+      realtimeSnapshot: s.realtimeSnapshot,
+      quality: s.quality,
+    }))
+  );
   const [viewMode, setViewMode] = useState<'confirmed' | 'realtime'>('confirmed');
 
   const activeSnapshot = viewMode === 'confirmed' ? confirmedSnapshot : (realtimeSnapshot || confirmedSnapshot);

@@ -1,10 +1,19 @@
 import React, { useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { GitBranch, Layers, ArrowUpRight, ArrowDownRight, Shield, Activity, Lock, Eye } from 'lucide-react';
 import { useMarketStore } from '../../stores/marketStore';
 import { DataQualityBadge } from '../indicators/DataQualityBadge';
 
 export const MarketStructurePanel: React.FC = () => {
-  const { symbol, timeframe, confirmedStructure, realtimeStructure, quality } = useMarketStore();
+  const { symbol, timeframe, confirmedStructure, realtimeStructure, quality } = useMarketStore(
+    useShallow((s) => ({
+      symbol: s.symbol,
+      timeframe: s.timeframe,
+      confirmedStructure: s.confirmedStructure,
+      realtimeStructure: s.realtimeStructure,
+      quality: s.quality,
+    }))
+  );
   const [viewMode, setViewMode] = useState<'confirmed' | 'realtime'>('confirmed');
 
   const activeStruct = viewMode === 'confirmed' ? confirmedStructure : (realtimeStructure || confirmedStructure);

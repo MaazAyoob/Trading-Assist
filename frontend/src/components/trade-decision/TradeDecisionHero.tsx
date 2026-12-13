@@ -1,4 +1,5 @@
 import React from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { Shield, AlertTriangle, Clock, ArrowUpRight, ArrowDownRight, MinusCircle, Info, Sparkles, CheckCircle2, XCircle } from 'lucide-react';
 import { useMarketStore, formatSymbolPrice, getAlignmentScoreTier } from '../../stores/marketStore';
 
@@ -12,7 +13,18 @@ export const TradeDecisionHero: React.FC = () => {
     multiStrategyDecisions,
     candles,
     isLoading,
-  } = useMarketStore();
+  } = useMarketStore(
+    useShallow((s) => ({
+      symbol: s.symbol,
+      confirmedTradeDecision: s.confirmedTradeDecision,
+      realtimeTradeDecision: s.realtimeTradeDecision,
+      selectedStrategyId: s.selectedStrategyId,
+      setSelectedStrategyId: s.setSelectedStrategyId,
+      multiStrategyDecisions: s.multiStrategyDecisions,
+      candles: s.candles,
+      isLoading: s.isLoading,
+    }))
+  );
 
   const decision = confirmedTradeDecision || realtimeTradeDecision;
 

@@ -122,7 +122,18 @@ export interface ScalpComparisonResponse {
     direction: string;
     score: number;
     net_score: number;
-    trade_plan: any;
+    trade_plan: {
+      entry_price?: number | null;
+      stop_loss?: number | null;
+      tp1?: number | null;
+      tp2?: number | null;
+      tp3?: number | null;
+      rr_tp1?: number | null;
+      rr_tp2?: number | null;
+      rr_tp3?: number | null;
+      plan_available?: boolean;
+      [key: string]: any;
+    } | null;
     reasons: string[];
   };
   v2: {
@@ -134,8 +145,9 @@ export interface ScalpComparisonResponse {
     score: number;
     alignment_score: number;
     strength: string;
-    entry: any;
-    take_profits: any;
+    entry: ScalpV2Entry | null;
+    stop_loss: ScalpV2StopLoss | null;
+    take_profits: ScalpV2TakeProfits | null;
     supporting_factors: string[];
     frequency_signals_last_24h: number;
   };

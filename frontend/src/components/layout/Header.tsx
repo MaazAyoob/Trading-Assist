@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { useMarketStore, formatSymbolPrice, formatPercentage } from '../../stores/marketStore';
+import { useShallow } from 'zustand/react/shallow';
 import { ProfileSelector } from '../profiles/ProfileSelector';
 
 export const Header: React.FC = () => {
@@ -24,7 +25,20 @@ export const Header: React.FC = () => {
     isStale,
     quality,
     candles,
-  } = useMarketStore();
+    isLoading,
+  } = useMarketStore(
+    useShallow((s) => ({
+      symbol: s.symbol,
+      ticker: s.ticker,
+      connectionState: s.connectionState,
+      lastUpdated: s.lastUpdated,
+      latencyMs: s.latencyMs,
+      isStale: s.isStale,
+      quality: s.quality,
+      candles: s.candles,
+      isLoading: s.isLoading,
+    }))
+  );
 
   const [showQualityModal, setShowQualityModal] = useState<boolean>(false);
   const [showMobileInfo, setShowMobileInfo] = useState<boolean>(false);
@@ -90,9 +104,13 @@ export const Header: React.FC = () => {
   };
 
   const getQualityBadge = () => {
-    const qStatus = quality?.status || 'HEALTHY';
+    const qStatus = !quality
+      ? (isLoading ? 'CHECKING' : 'UNAVAILABLE')
+      : (isStale || quality.stale || quality.is_stale) && quality.status === 'HEALTHY'
+      ? 'STALE'
+      : quality.status;
     const isHealthy = qStatus === 'HEALTHY';
-    const isWarning = qStatus === 'WARNING';
+    const isWarning = qStatus === 'WARNING' || qStatus === 'STALE' || qStatus === 'CHECKING' || qStatus === 'INSUFFICIENT_DATA';
 
     return (
       <div
@@ -109,7 +127,7 @@ export const Header: React.FC = () => {
         {isHealthy ? (
           <CheckCircle2 className="w-3 h-3 text-emerald-400" />
         ) : (
-          <AlertTriangle className="w-3 h-3 text-amber-400" />
+          <AlertTriangle className={`w-3 h-3 ${isWarning ? 'text-amber-400' : 'text-rose-400'}`} />
         )}
         <span>DATA: {qStatus}</span>
 
@@ -122,20 +140,20 @@ export const Header: React.FC = () => {
             </div>
             <div className="space-y-1 text-slate-400 font-mono text-[10px]">
               <div className="flex justify-between">
-                <span>OHLCV Sequence:</span>
-                <span className="text-emerald-400">VALID</span>
+                <span>OHLCV Status:</span>
+                <span className={isHealthy ? 'text-emerald-400' : 'text-amber-400'}>{qStatus}</span>
               </div>
               <div className="flex justify-between">
-                <span>Detected Gaps:</span>
-                <span className="text-slate-200">{quality?.gap_count || 0}</span>
+                <span>Candles Validated:</span>
+                <span className="text-slate-200">{quality ? (quality.candle_count ?? quality.total_candles ?? 0) : '—'}</span>
               </div>
               <div className="flex justify-between">
-                <span>Candle Latency:</span>
-                <span className="text-indigo-300">{latencyMs} ms</span>
+                <span>Detected Gaps / Invalid:</span>
+                <span className="text-slate-200">{quality ? `${quality.gap_count} / ${quality.invalid_count}` : '—'}</span>
               </div>
               <div className="flex justify-between">
-                <span>Reliability:</span>
-                <span className="text-emerald-400">100% Deterministic</span>
+                <span>REST Fetch Latency:</span>
+                <span className="text-indigo-300">{latencyMs !== null ? `${latencyMs} ms` : '—'}</span>
               </div>
             </div>
           </div>
@@ -231,7 +249,7 @@ export const Header: React.FC = () => {
         <div className="hidden sm:flex items-center gap-2 text-[11px] text-slate-400 font-mono">
           <span className="flex items-center gap-1">
             <Zap className="w-3 h-3 text-indigo-400" />
-            <strong className="text-slate-300">{latencyMs}ms</strong>
+            <strong className="text-slate-300">{latencyMs !== null ? `${latencyMs}ms` : '—'}</strong>
           </span>
           <span className="text-slate-600 hidden md:inline">|</span>
           <span className="hidden md:inline">{localTimeStr}</span>
@@ -274,13 +292,19 @@ export const Header: React.FC = () => {
               </div>
               <div className="flex justify-between items-center bg-slate-900/60 p-2 rounded border border-slate-800">
                 <span className="text-slate-400">Data Stream:</span>
-                <span className="text-emerald-400 font-bold">
-                  {quality?.status || 'HEALTHY'}
+                <span className={`font-bold ${
+                  quality?.status === 'HEALTHY' && !isStale
+                    ? 'text-emerald-400'
+                    : quality?.status === 'INVALID'
+                    ? 'text-rose-400'
+                    : 'text-amber-400'
+                }`}>
+                  {!quality ? (isLoading ? 'CHECKING' : 'UNAVAILABLE') : (isStale ? 'STALE' : quality.status)}
                 </span>
               </div>
               <div className="flex justify-between items-center bg-slate-900/60 p-2 rounded border border-slate-800">
                 <span className="text-slate-400">Feed Latency:</span>
-                <span className="text-indigo-300 font-bold">{latencyMs} ms</span>
+                <span className="text-indigo-300 font-bold">{latencyMs !== null ? `${latencyMs} ms` : '—'}</span>
               </div>
               <div className="flex justify-between items-center bg-slate-900/60 p-2 rounded border border-slate-800">
                 <span className="text-slate-400">Last Candle UTC:</span>

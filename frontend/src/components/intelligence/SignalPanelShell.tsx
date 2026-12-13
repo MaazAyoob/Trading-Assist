@@ -1,4 +1,5 @@
 import React from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { Cpu, ShieldCheck, Sparkles, CheckCircle2, AlertCircle, ArrowUpRight, ArrowDownRight, MinusCircle, Info } from 'lucide-react';
 import { useMarketStore, formatSymbolPrice } from '../../stores/marketStore';
 
@@ -9,7 +10,15 @@ export const SignalPanelShell: React.FC = () => {
     realtimeTradeDecision,
     confirmedSignal,
     realtimeSignal,
-  } = useMarketStore();
+  } = useMarketStore(
+    useShallow((s) => ({
+      symbol: s.symbol,
+      confirmedTradeDecision: s.confirmedTradeDecision,
+      realtimeTradeDecision: s.realtimeTradeDecision,
+      confirmedSignal: s.confirmedSignal,
+      realtimeSignal: s.realtimeSignal,
+    }))
+  );
 
   const decision = confirmedTradeDecision || realtimeTradeDecision;
   const signal = confirmedSignal || realtimeSignal;

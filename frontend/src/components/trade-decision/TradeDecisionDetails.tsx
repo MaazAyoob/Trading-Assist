@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   Shield,
   CheckCircle2,
@@ -17,7 +18,16 @@ import {
 import { useMarketStore, formatSymbolPrice } from '../../stores/marketStore';
 
 export const TradeDecisionDetails: React.FC = () => {
-  const { symbol, confirmedTradeDecision, realtimeTradeDecision, multiStrategyDecisions, selectedStrategyId, setSelectedStrategyId } = useMarketStore();
+  const { symbol, confirmedTradeDecision, realtimeTradeDecision, multiStrategyDecisions, selectedStrategyId, setSelectedStrategyId } = useMarketStore(
+    useShallow((s) => ({
+      symbol: s.symbol,
+      confirmedTradeDecision: s.confirmedTradeDecision,
+      realtimeTradeDecision: s.realtimeTradeDecision,
+      multiStrategyDecisions: s.multiStrategyDecisions,
+      selectedStrategyId: s.selectedStrategyId,
+      setSelectedStrategyId: s.setSelectedStrategyId,
+    }))
+  );
   const [activeTab, setActiveTab] = useState<'audit' | 'invalidation' | 'targets' | 'candidates'>('audit');
 
   const decision = confirmedTradeDecision || realtimeTradeDecision;

@@ -1,19 +1,28 @@
 import React from 'react';
-import { ArrowUpRight, ArrowDownRight, TrendingUp, BarChart2 } from 'lucide-react';
-import { useMarketStore } from '../../stores/marketStore';
+import { ArrowUpRight, ArrowDownRight, BarChart2 } from 'lucide-react';
+import { useMarketStore, formatSymbolPrice } from '../../stores/marketStore';
+import { useShallow } from 'zustand/react/shallow';
 
 export const TickerBar: React.FC = () => {
-  const { symbol, timeframe, ticker, candles } = useMarketStore();
+  const { symbol, timeframe, ticker, candles } = useMarketStore(
+    useShallow((s) => ({
+      symbol: s.symbol,
+      timeframe: s.timeframe,
+      ticker: s.ticker,
+      candles: s.candles,
+    }))
+  );
 
-  const currentPrice = ticker?.price ?? (candles.length > 0 ? candles[candles.length - 1].close : 0);
-  const changePercent = ticker?.price_change_percent ?? 0;
-  const changeAmount = ticker?.price_change ?? 0;
-  const isPositive = changePercent >= 0;
+  const hasLiveTicker = Boolean(ticker && ticker.symbol === symbol);
+  const currentPrice = hasLiveTicker ? ticker!.price : (candles.length > 0 ? candles[candles.length - 1].close : null);
+  const changePercent = hasLiveTicker ? ticker!.price_change_percent : null;
+  const changeAmount = hasLiveTicker ? ticker!.price_change : null;
+  const isPositive = (changePercent ?? 0) >= 0;
 
-  const high24h = ticker?.high_24h ?? 0;
-  const low24h = ticker?.low_24h ?? 0;
-  const volume24h = ticker?.volume_24h ?? 0;
-  const quoteVolume24h = ticker?.quote_volume_24h ?? 0;
+  const high24h = hasLiveTicker ? ticker!.high_24h : 0;
+  const low24h = hasLiveTicker ? ticker!.low_24h : 0;
+  const volume24h = hasLiveTicker ? ticker!.volume_24h : 0;
+  const quoteVolume24h = hasLiveTicker ? ticker!.quote_volume_24h : 0;
 
   return (
     <div className="bg-surface-elevated border-b border-border px-3 sm:px-4 py-2 sm:py-2.5 flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 select-none">
@@ -24,32 +33,38 @@ export const TickerBar: React.FC = () => {
             {symbol.replace('USDT', '/USDT')}
           </div>
           <span className="text-[10px] sm:text-xs text-text-muted font-mono uppercase bg-surface-card px-1.5 py-0.5 sm:px-2 sm:py-1 rounded border border-border-subtle">
-            SPOT
+            {hasLiveTicker ? 'SPOT LIVE' : currentPrice !== null ? 'LAST CLOSE' : 'SPOT'}
           </span>
         </div>
 
         <div className="flex items-baseline gap-2">
           <span className="text-xl sm:text-2xl font-bold font-mono tracking-tight text-text-primary">
-            ${currentPrice > 0 ? currentPrice.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '---.--'}
+            ${currentPrice !== null ? formatSymbolPrice(symbol, currentPrice) : '—'}
           </span>
-          <div
-            className={`flex items-center text-[10px] sm:text-xs font-mono font-semibold px-1.5 sm:px-2 py-0.5 rounded ${
-              isPositive
-                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
-                : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
-            }`}
-          >
-            {isPositive ? (
-              <ArrowUpRight className="w-3 h-3 sm:w-3.5 sm:h-3.5 mr-0.5" />
-            ) : (
-              <ArrowDownRight className="w-3 h-3 sm:w-3.5 sm:h-3.5 mr-0.5" />
-            )}
-            <span>
-              {isPositive ? '+' : ''}
-              {changePercent.toFixed(2)}%
-              <span className="hidden xs:inline"> (${Math.abs(changeAmount).toFixed(2)})</span>
+          {changePercent !== null && changeAmount !== null ? (
+            <div
+              className={`flex items-center text-[10px] sm:text-xs font-mono font-semibold px-1.5 sm:px-2 py-0.5 rounded ${
+                isPositive
+                  ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
+                  : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
+              }`}
+            >
+              {isPositive ? (
+                <ArrowUpRight className="w-3 h-3 sm:w-3.5 sm:h-3.5 mr-0.5" />
+              ) : (
+                <ArrowDownRight className="w-3 h-3 sm:w-3.5 sm:h-3.5 mr-0.5" />
+              )}
+              <span>
+                {isPositive ? '+' : ''}
+                {changePercent.toFixed(2)}%
+                <span className="hidden xs:inline"> (${formatSymbolPrice(symbol, Math.abs(changeAmount))})</span>
+              </span>
+            </div>
+          ) : (
+            <span className="text-[10px] sm:text-xs font-mono text-slate-500 px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800">
+              24h Δ unavailable
             </span>
-          </div>
+          )}
         </div>
       </div>
 

@@ -44,13 +44,20 @@ export interface MarketDataQuality {
   symbol: string;
   timeframe: string;
   status: QualityStatus;
-  total_candles: number;
-  valid_candles: number;
-  gap_count: number;
+  latest_timestamp?: number | null;
+  candle_count: number;
   duplicate_count: number;
-  out_of_order_count: number;
-  is_stale: boolean;
-  details: string[];
+  gap_count: number;
+  invalid_count: number;
+  gaps?: Array<Record<string, unknown>>;
+  stale: boolean;
+  validation_messages: string[];
+  // Optional legacy compatibility aliases
+  total_candles?: number;
+  valid_candles?: number;
+  out_of_order_count?: number;
+  is_stale?: boolean;
+  details?: string[];
 }
 
 export interface TrendIndicators {
