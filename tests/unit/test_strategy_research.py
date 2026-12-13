@@ -164,3 +164,92 @@ def test_research_engine_synthetic_run():
     assert "EXP_A2_PULLBACK_VWAP" in results
     assert "EXP_F1_COMBINED_CANDIDATE" in results
     assert results["BASELINE"].status == ResearchStatusEnum.VALIDATION_FAILED
+
+
+def test_divergence_macd_hist_and_f1_structural_gates():
+    """Verify EXP_B2 MACD histogram divergence and EXP_F1 first_structural_event parameters are active."""
+    from app.indicators.base import (
+        IndicatorSnapshot, TrendIndicators, MomentumIndicators, VolatilityIndicators, VolumeIndicators,
+    )
+    from app.structure.models import SwingPoint, SwingTypeEnum
+    from app.signals.models import SignalDirectionEnum
+    from app.data.schema import QualityStatusEnum
+    from app.strategy_research.experiments import CombinedStrategyFilter
+
+    base_ts = 1704067200000
+    candle = Candle(timestamp=base_ts + 200 * 900000, open=50000.0, high=50100.0, low=49900.0, close=50050.0, volume=100.0, is_closed=True, state=CandleStateEnum.CLOSED)
+    swings = [
+        SwingPoint(id="SH_1", type=SwingTypeEnum.SWING_HIGH, price=50000.0, swing_timestamp=base_ts + 10 * 900000, confirmation_timestamp=base_ts + 13 * 900000, is_confirmed=True),
+        SwingPoint(id="SH_2", type=SwingTypeEnum.SWING_HIGH, price=51000.0, swing_timestamp=base_ts + 30 * 900000, confirmation_timestamp=base_ts + 33 * 900000, is_confirmed=True),
+    ]
+    ind_bear_div = IndicatorSnapshot(
+        symbol="BTCUSDT", timeframe="15m", timestamp=candle.timestamp, is_confirmed=True, quality_status=QualityStatusEnum.HEALTHY,
+        trend=TrendIndicators(ema_21=50000.0),
+        momentum=MomentumIndicators(rsi=65.0, macd_histogram=10.0),
+        volatility=VolatilityIndicators(atr=200.0),
+        volume=VolumeIndicators(),
+    )
+    # Earlier swing peak had stronger MACD histogram (40.0 > 10.0) -> bearish divergence suppresses LONG
+    hist_map = {swings[0].swing_timestamp: 40.0}
+    assert DivergenceResearchFilter.evaluate(SignalDirectionEnum.LONG_SETUP, swings, ind_bear_div, "MACD_HIST", macd_hist_by_ts=hist_map) is False
+    # If current MACD histogram is stronger (50.0 > 40.0) -> confirms expansion, permitted
+    ind_bull_conf = ind_bear_div.model_copy(deep=True)
+    ind_bull_conf.momentum.macd_histogram = 50.0
+    assert DivergenceResearchFilter.evaluate(SignalDirectionEnum.LONG_SETUP, swings, ind_bull_conf, "MACD_HIST", macd_hist_by_ts=hist_map) is True
+
+    # EXP_F1 CombinedStrategyFilter must enforce first_structural_event when enabled
+    flt = CombinedStrategyFilter({
+        "first_structural_event": True,
+        "max_bars_post_breakout": 3,
+        "extension_cap_atr": 2.0,
+        "pullback_ema21_max_atr": 2.0,
+        "one_setup_per_episode": False,
+        "suppress_rsi_divergence": False,
+    })
+    assert flt.evaluate(candle, 50, ind_bear_div, SignalDirectionEnum.LONG_SETUP, [], last_structure_event_idx=None) is False
+    assert flt.evaluate(candle, 50, ind_bear_div, SignalDirectionEnum.LONG_SETUP, [], last_structure_event_idx=48) is True
+
+
+def test_real_dataset_exp_c1_nonzero_mfe_mae_and_no_tail_zero_padding():
+    """Verify real 500-bar dataset produces active EXP_C1 traces, true high/low MFE/MAE, and no 0-padded tails."""
+    import json
+    from pathlib import Path
+    from app.forensics.models import ScoreTraceRecord
+
+    data_path = Path("backend/data/processed/BTCUSDT_15m_1787132700000_1787582699999_d02351a2.json")
+    raw = json.loads(data_path.read_text(encoding="utf-8"))
+    candles = [Candle(**c) for c in (raw["candles"] if isinstance(raw, dict) else raw)]
+
+    base_traces, by_exp = StrategyResearchEngine._execute_causal_pass(candles)
+    assert len(base_traces) > 0
+    assert len(by_exp["EXP_C1_FIRST_STRUCTURAL_EVENT"]) > 0, "EXP_C1 must track BOS breaks dynamically"
+    assert len(by_exp["EXP_B2_DIVERGENCE_MACD"]) < len(base_traces)
+
+    # Trailing signal near dataset end must omit unresolved horizon h=20 instead of padding 0.0
+    tail_trace = max(base_traces, key=lambda t: t.candle_index)
+    if tail_trace.candle_index + 20 >= len(candles):
+        assert 20 not in tail_trace.post_returns
+
+    # True MFE/MAE captures intra-horizon extremes even when close return is smaller
+    for t in base_traces:
+        if 5 in t.post_mfe and 5 in t.post_mae:
+            assert t.post_mfe[5] >= 0.0
+            assert t.post_mae[5] <= 0.0
+            assert t.post_mae[5] <= t.post_returns[5] <= t.post_mfe[5] + 1e-6
+
+    # StrategyEvaluator uses real post_mfe / post_mae and excludes missing horizon tails
+    t_whipsaw = ScoreTraceRecord(
+        signal_id="W1", candle_index=0, timestamp=TRAIN_START + 1000, close_price=100.0,
+        direction="LONG_SETUP", strength="MODERATE", status="VALID",
+        trend_score=60.0, momentum_score=60.0, structure_score=60.0, volume_score=60.0,
+        volatility_score=50.0, regime_score=60.0,
+        trend_contribution=20.0, momentum_contribution=15.0, structure_contribution=15.0, volume_contribution=10.0,
+        raw_score=60.0, regime_modifier=1.0, volatility_modifier=1.0, conflict_penalty=0.0, net_score=60.0,
+        pre_returns={5: 0.001},
+        post_returns={5: 0.0},  # Close back to flat even though intra-horizon moved +4% / -3%
+        post_mfe={5: 0.04},
+        post_mae={5: -0.03},
+    )
+    metrics = StrategyEvaluator.evaluate_partition("TRAIN", TRAIN_START, TRAIN_END, 100, [t_whipsaw])
+    assert abs(metrics.mfe_5c_median - 0.04) < 1e-6
+    assert abs(metrics.mae_5c_median - (-0.03)) < 1e-6

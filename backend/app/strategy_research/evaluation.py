@@ -51,52 +51,74 @@ class StrategyEvaluator:
         short_traces = [t for t in p_traces if t.direction == "SHORT_SETUP"]
         l_cnt, s_cnt = len(long_traces), len(short_traces)
 
-        # Forward analytical returns
-        h1_arr = np.array([t.post_returns.get(1, 0.0) for t in p_traces])
-        h3_arr = np.array([t.post_returns.get(3, 0.0) for t in p_traces])
-        h5_arr = np.array([t.post_returns.get(5, 0.0) for t in p_traces])
-        h10_arr = np.array([t.post_returns.get(10, 0.0) for t in p_traces])
-        h20_arr = np.array([t.post_returns.get(20, 0.0) for t in p_traces])
+        def _resolved(subset: List[ScoreTraceRecord], h: int, kind: str = "post") -> np.ndarray:
+            src_attr = "post_returns" if kind == "post" else "pre_returns"
+            vals = [
+                getattr(t, src_attr)[h]
+                for t in subset
+                if h in getattr(t, src_attr) and getattr(t, src_attr)[h] is not None
+            ]
+            return np.array(vals, dtype=np.float64)
+
+        def _med(arr: np.ndarray) -> float:
+            return float(np.median(arr)) if len(arr) > 0 else 0.0
+
+        def _mean(arr: np.ndarray) -> float:
+            return float(np.mean(arr)) if len(arr) > 0 else 0.0
+
+        # Forward analytical returns (strictly over resolved horizons — never zero-padded)
+        h1_arr = _resolved(p_traces, 1)
+        h3_arr = _resolved(p_traces, 3)
+        h5_arr = _resolved(p_traces, 5)
+        h10_arr = _resolved(p_traces, 10)
+        h20_arr = _resolved(p_traces, 20)
 
         # Long vs Short breakdown
-        l_h5 = np.array([t.post_returns.get(5, 0.0) for t in long_traces]) if long_traces else np.array([0.0])
-        s_h5 = np.array([t.post_returns.get(5, 0.0) for t in short_traces]) if short_traces else np.array([0.0])
-        l_h10 = np.array([t.post_returns.get(10, 0.0) for t in long_traces]) if long_traces else np.array([0.0])
-        s_h10 = np.array([t.post_returns.get(10, 0.0) for t in short_traces]) if short_traces else np.array([0.0])
-        l_h20 = np.array([t.post_returns.get(20, 0.0) for t in long_traces]) if long_traces else np.array([0.0])
-        s_h20 = np.array([t.post_returns.get(20, 0.0) for t in short_traces]) if short_traces else np.array([0.0])
+        l_h5 = _resolved(long_traces, 5)
+        s_h5 = _resolved(short_traces, 5)
+        l_h10 = _resolved(long_traces, 10)
+        s_h10 = _resolved(short_traces, 10)
+        l_h20 = _resolved(long_traces, 20)
+        s_h20 = _resolved(short_traces, 20)
 
-        pos_5c = float(np.mean(h5_arr > 1e-4) * 100)
-        pos_10c = float(np.mean(h10_arr > 1e-4) * 100)
+        pos_5c = float(np.mean(h5_arr > 1e-4) * 100) if len(h5_arr) > 0 else 0.0
+        pos_10c = float(np.mean(h10_arr > 1e-4) * 100) if len(h10_arr) > 0 else 0.0
 
         # Cost sensitivity (0 bps, 5 bps = 0.0005, 10 bps = 0.0010)
-        med_5c = float(np.median(h5_arr))
+        med_5c = _med(h5_arr)
         cost_0 = med_5c
         cost_5 = med_5c - 0.0005
         cost_10 = med_5c - 0.0010
 
         # Timing metrics (Pre vs Post)
-        pre_1 = float(np.median([t.pre_returns.get(1, 0.0) for t in p_traces]))
-        pre_3 = float(np.median([t.pre_returns.get(3, 0.0) for t in p_traces]))
-        pre_5 = float(np.median([t.pre_returns.get(5, 0.0) for t in p_traces]))
-        pre_10 = float(np.median([t.pre_returns.get(10, 0.0) for t in p_traces]))
-        pre_20 = float(np.median([t.pre_returns.get(20, 0.0) for t in p_traces]))
+        pre_1 = _med(_resolved(p_traces, 1, "pre"))
+        pre_3 = _med(_resolved(p_traces, 3, "pre"))
+        pre_5 = _med(_resolved(p_traces, 5, "pre"))
+        pre_10 = _med(_resolved(p_traces, 10, "pre"))
+        pre_20 = _med(_resolved(p_traces, 20, "pre"))
 
-        post_1 = float(np.median(h1_arr))
-        post_3 = float(np.median(h3_arr))
-        post_5 = float(np.median(h5_arr))
-        post_10 = float(np.median(h10_arr))
-        post_20 = float(np.median(h20_arr))
+        post_1 = _med(h1_arr)
+        post_3 = _med(h3_arr)
+        post_5 = med_5c
+        post_10 = _med(h10_arr)
+        post_20 = _med(h20_arr)
 
         # Long pre vs post for trend-chasing flag
-        l_pre5 = float(np.median([t.pre_returns.get(5, 0.0) for t in long_traces])) if long_traces else 0.0
-        l_post5 = float(np.median(l_h5))
+        l_pre5 = _med(_resolved(long_traces, 5, "pre"))
+        l_post5 = _med(l_h5)
         is_trend_chasing = (l_pre5 > 0.0015 and l_post5 < 0.0)
 
         corr_5c = 0.0
-        pre_arr5 = np.array([t.pre_returns.get(5, 0.0) for t in p_traces])
-        if np.std(pre_arr5) > 1e-8 and np.std(h5_arr) > 1e-8:
-            corr_5c = float(np.corrcoef(pre_arr5, h5_arr)[0, 1])
+        paired_pre_post = [
+            (t.pre_returns[5], t.post_returns[5])
+            for t in p_traces
+            if 5 in t.pre_returns and 5 in t.post_returns
+        ]
+        if len(paired_pre_post) >= 3:
+            pre_arr5 = np.array([p[0] for p in paired_pre_post], dtype=np.float64)
+            post_arr5 = np.array([p[1] for p in paired_pre_post], dtype=np.float64)
+            if np.std(pre_arr5) > 1e-8 and np.std(post_arr5) > 1e-8:
+                corr_5c = float(np.corrcoef(pre_arr5, post_arr5)[0, 1])
 
         timing = PartitionTimingMetrics(
             pre_1_median=round(pre_1, 6),
@@ -125,8 +147,8 @@ class StrategyEvaluator:
         regimes = set(t.regime_at_signal for t in p_traces)
         for r in regimes:
             r_traces = [t for t in p_traces if t.regime_at_signal == r]
-            if r_traces:
-                r_rets = [t.post_returns.get(5, 0.0) for t in r_traces]
+            r_rets = [t.post_returns[5] for t in r_traces if 5 in t.post_returns]
+            if r_rets:
                 regime_breakdown[r] = {
                     "count": len(r_traces),
                     "h5_median": round(float(np.median(r_rets)), 6),
@@ -134,6 +156,12 @@ class StrategyEvaluator:
                 }
 
         warning = "INSUFFICIENT_SAMPLE" if n_sig < 10 else ("SMALL_SAMPLE" if n_sig < 30 else "VALID")
+
+        # True intra-horizon high/low MFE & MAE over resolved 5-bar windows
+        mfe_5_vals = [t.post_mfe[5] for t in p_traces if 5 in t.post_mfe]
+        mae_5_vals = [t.post_mae[5] for t in p_traces if 5 in t.post_mae]
+        mfe_5c_med = float(np.median(mfe_5_vals)) if mfe_5_vals else (float(np.median(h5_arr[h5_arr > 0])) if np.any(h5_arr > 0) else 0.0)
+        mae_5c_med = float(np.median(mae_5_vals)) if mae_5_vals else (float(np.median(h5_arr[h5_arr < 0])) if np.any(h5_arr < 0) else 0.0)
 
         return PartitionPerformanceMetrics(
             partition_name=partition_name,
@@ -146,25 +174,25 @@ class StrategyEvaluator:
             signals_per_day=round(n_sig / days, 2),
             signals_per_100_candles=round((n_sig / max(1, candle_count)) * 100, 2),
             h1_median=round(post_1, 6),
-            h1_mean=round(float(np.mean(h1_arr)), 6),
+            h1_mean=round(_mean(h1_arr), 6),
             h3_median=round(post_3, 6),
-            h3_mean=round(float(np.mean(h3_arr)), 6),
+            h3_mean=round(_mean(h3_arr), 6),
             h5_median=round(post_5, 6),
-            h5_mean=round(float(np.mean(h5_arr)), 6),
+            h5_mean=round(_mean(h5_arr), 6),
             h10_median=round(post_10, 6),
-            h10_mean=round(float(np.mean(h10_arr)), 6),
+            h10_mean=round(_mean(h10_arr), 6),
             h20_median=round(post_20, 6),
-            h20_mean=round(float(np.mean(h20_arr)), 6),
-            long_5c_median=round(float(np.median(l_h5)), 6),
-            short_5c_median=round(float(np.median(s_h5)), 6),
-            long_10c_median=round(float(np.median(l_h10)), 6),
-            short_10c_median=round(float(np.median(s_h10)), 6),
-            long_20c_median=round(float(np.median(l_h20)), 6),
-            short_20c_median=round(float(np.median(s_h20)), 6),
+            h20_mean=round(_mean(h20_arr), 6),
+            long_5c_median=round(_med(l_h5), 6),
+            short_5c_median=round(_med(s_h5), 6),
+            long_10c_median=round(_med(l_h10), 6),
+            short_10c_median=round(_med(s_h10), 6),
+            long_20c_median=round(_med(l_h20), 6),
+            short_20c_median=round(_med(s_h20), 6),
             positive_rate_5c=round(pos_5c, 2),
             positive_rate_10c=round(pos_10c, 2),
-            mfe_5c_median=round(float(np.median(h5_arr[h5_arr > 0])) if np.any(h5_arr > 0) else 0.0, 6),
-            mae_5c_median=round(float(np.median(h5_arr[h5_arr < 0])) if np.any(h5_arr < 0) else 0.0, 6),
+            mfe_5c_median=round(mfe_5c_med, 6),
+            mae_5c_median=round(mae_5c_med, 6),
             h5_median_cost_0bps=round(cost_0, 6),
             h5_median_cost_5bps=round(cost_5, 6),
             h5_median_cost_10bps=round(cost_10, 6),
@@ -234,16 +262,37 @@ class StrategyEvaluator:
             (60.0, 70.0),
             (70.0, 100.0),
         ]
+        bin_indices = []
         meds = []
-        for lo, hi in bins:
-            b_traces = [t for t in traces if lo <= t.net_score < hi or (hi == 100.0 and t.net_score == 100.0)]
-            if b_traces:
-                meds.append(float(np.median([t.post_returns.get(5, 0.0) for t in b_traces])))
-            else:
-                meds.append(0.0)
+        for b_idx, (lo, hi) in enumerate(bins):
+            b_vals = [
+                t.post_returns[5]
+                for t in traces
+                if (lo <= t.net_score < hi or (hi == 100.0 and t.net_score == 100.0)) and 5 in t.post_returns
+            ]
+            if b_vals:
+                bin_indices.append(float(b_idx))
+                meds.append(float(np.median(b_vals)))
 
         if len(meds) >= 3 and np.std(meds) > 1e-8:
-            corr = float(np.corrcoef(np.arange(len(meds)), np.array(meds))[0, 1])
+            # True Spearman rank correlation over populated bins
+            def _rankdata(arr: List[float]) -> np.ndarray:
+                indexed = sorted(enumerate(arr), key=lambda x: x[1])
+                ranks = np.empty(len(arr), dtype=np.float64)
+                k = 0
+                while k < len(indexed):
+                    end = k
+                    while end + 1 < len(indexed) and indexed[end + 1][1] == indexed[k][1]:
+                        end += 1
+                    avg_r = (k + end) / 2.0 + 1.0
+                    for m in range(k, end + 1):
+                        ranks[indexed[m][0]] = avg_r
+                    k = end + 1
+                return ranks
+
+            rx = _rankdata(bin_indices)
+            ry = _rankdata(meds)
+            corr = float(np.corrcoef(rx, ry)[0, 1]) if np.std(rx) > 1e-8 and np.std(ry) > 1e-8 else 0.0
         else:
             corr = 0.0
 

@@ -147,3 +147,86 @@ def test_roc_math():
     closes[-1] = 110.0
     roc = compute_roc(closes, period=12)
     assert np.isclose(roc[-1], 10.0)
+
+
+def test_rsi_wilder_reference_and_first_valid_index():
+    """Verify RSI initializes cleanly at index `period` from real price changes and follows Wilder smoothing."""
+    # 10 gains of +2.0 followed by 4 losses of -1.0 -> avg_gain=20/14, avg_loss=4/14, RS=5
+    prices = [100.0]
+    for _ in range(10):
+        prices.append(prices[-1] + 2.0)
+    for _ in range(4):
+        prices.append(prices[-1] - 1.0)
+    # Two additional changes for multi-step Wilder smoothing checks
+    prices.append(prices[-1] + 3.0)
+    prices.append(prices[-1] - 2.0)
+
+    rsi = compute_rsi(np.array(prices, dtype=np.float64), period=14)
+    assert np.all(np.isnan(rsi[:14]))
+
+    # Independent Wilder reference
+    expected_ag = 20.0 / 14.0
+    expected_al = 4.0 / 14.0
+    expected_rsi_14 = 100.0 - (100.0 / (1.0 + expected_ag / expected_al))
+    assert np.isclose(rsi[14], expected_rsi_14)
+
+    expected_ag = (expected_ag * 13.0 + 3.0) / 14.0
+    expected_al = (expected_al * 13.0 + 0.0) / 14.0
+    expected_rsi_15 = 100.0 - (100.0 / (1.0 + expected_ag / expected_al))
+    assert np.isclose(rsi[15], expected_rsi_15)
+
+    expected_ag = (expected_ag * 13.0 + 0.0) / 14.0
+    expected_al = (expected_al * 13.0 + 2.0) / 14.0
+    expected_rsi_16 = 100.0 - (100.0 / (1.0 + expected_ag / expected_al))
+    assert np.isclose(rsi[16], expected_rsi_16)
+
+
+def test_adx_wilder_initialization_flat_symmetric_and_nan_guards():
+    """Verify ADX Wilder init on bar-to-bar transitions and finite behavior on flat/symmetric markets."""
+    # Strong monotonic uptrend: TR=3, +DM=2 -> +DI[14] = (2/3)*100, -DI[14] = 0, ADX[27] = 100
+    n = 40
+    up_h = np.array([102.0 + i * 2.0 for i in range(n)], dtype=np.float64)
+    up_l = np.array([99.0 + i * 2.0 for i in range(n)], dtype=np.float64)
+    up_c = np.array([101.0 + i * 2.0 for i in range(n)], dtype=np.float64)
+    adx, pdi, mdi = compute_adx(up_h, up_l, up_c, period=14)
+    assert np.all(np.isnan(pdi[:14]))
+    assert np.all(np.isnan(adx[:27]))
+    assert np.isclose(pdi[14], (2.0 / 3.0) * 100.0)
+    assert np.isclose(mdi[14], 0.0)
+    assert np.isclose(adx[27], 100.0)
+    assert np.isclose(adx[-1], 100.0)
+
+    # Flat / zero-range candles: no division-by-zero NaNs
+    flat = np.full(n, 100.0, dtype=np.float64)
+    flat_rsi = compute_rsi(flat, period=14)
+    assert np.isclose(flat_rsi[14], 50.0)
+    assert np.all(np.isfinite(flat_rsi[14:]))
+
+    flat_adx, flat_pdi, flat_mdi = compute_adx(flat, flat, flat, period=14)
+    assert np.isclose(flat_pdi[14], 0.0)
+    assert np.isclose(flat_mdi[14], 0.0)
+    assert np.isclose(flat_adx[27], 0.0)
+    assert np.all(np.isfinite(flat_adx[27:]))
+
+    # Symmetrical bidirectional oscillation (+DM == -DM == 0) must not poison ADX to NaN
+    sym_h = np.array([102.0 if i % 2 == 0 else 101.0 for i in range(n)], dtype=np.float64)
+    sym_l = np.array([98.0 if i % 2 == 0 else 99.0 for i in range(n)], dtype=np.float64)
+    sym_c = np.full(n, 100.0, dtype=np.float64)
+    sym_adx, _, _ = compute_adx(sym_h, sym_l, sym_c, period=14)
+    assert np.all(np.isfinite(sym_adx[27:]))
+    assert np.isclose(sym_adx[-1], 0.0)
+
+    # Insufficient history & non-positive period guards
+    short = np.linspace(100.0, 110.0, 14)
+    assert np.all(np.isnan(compute_rsi(short, period=14)))
+    assert np.all(np.isnan(compute_rsi(flat, period=0)))
+    short_adx, _, _ = compute_adx(up_h[:27], up_l[:27], up_c[:27], period=14)
+    assert np.all(np.isnan(short_adx))
+
+    # Corrupted NaN prices must propagate NaN rather than masquerading as 0.0 change -> RSI 50.0
+    nan_prices = flat.copy()
+    nan_prices[5] = np.nan
+    nan_rsi = compute_rsi(nan_prices, period=14)
+    assert np.all(np.isnan(nan_rsi))
+    nan_adx, _, _ = compute_adx(nan_prices, nan_prices, nan_prices, period=14)
+    assert np.all(np.isnan(nan_adx))

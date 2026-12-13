@@ -2,6 +2,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 from app.data.schema import Candle, CandleStateEnum
 from app.indicators.base import IndicatorSnapshot
+from app.indicators.volatility import compute_atr
 from app.regime.config import RegimeConfig, default_regime_config
 from app.regime.models import (
     DirectionEnum,
@@ -36,6 +37,12 @@ class MarketRegimeEngine:
         symbol = indicators.symbol
         timeframe = indicators.timeframe
         ts = indicators.timestamp
+
+        calc_candles = (
+            [c for c in candles if c.is_closed or c.state == CandleStateEnum.CLOSED]
+            if is_confirmed
+            else list(candles)
+        )
 
         evidence: List[EvidenceItem] = []
         contradictions: List[EvidenceItem] = []
@@ -115,7 +122,7 @@ class MarketRegimeEngine:
                 )
 
         # Group 1D: Rolling VWAP Position
-        last_close = candles[-1].close if candles else None
+        last_close = calc_candles[-1].close if calc_candles else None
         if last_close is not None and trend.vwap is not None:
             if last_close > trend.vwap:
                 bull_trend_votes += 1
@@ -137,8 +144,18 @@ class MarketRegimeEngine:
                 )
 
         # Determine Direction
-        adx_val = trend.adx or 0.0
-        if adx_val < cfg.ADX_TREND_THRESHOLD:
+        adx_val = trend.adx if trend.adx is not None else None
+        if adx_val is None:
+            direction = DirectionEnum.UNCERTAIN
+            trend_strength = TrendStrengthEnum.NONE
+            evidence.append(
+                EvidenceItem(
+                    category=EvidenceCategoryEnum.TREND,
+                    description="Trend State: Insufficient warmup for ADX classification",
+                    metric_value="ADX: None",
+                )
+            )
+        elif adx_val < cfg.ADX_TREND_THRESHOLD:
             # Low ADX suppresses strong directional label into RANGE
             direction = DirectionEnum.RANGE
             evidence.append(
@@ -158,7 +175,9 @@ class MarketRegimeEngine:
         # ----------------------------------------------------
         # 2. Trend Strength Classification
         # ----------------------------------------------------
-        if adx_val >= cfg.ADX_VERY_STRONG_THRESHOLD:
+        if adx_val is None:
+            trend_strength = TrendStrengthEnum.NONE
+        elif adx_val >= cfg.ADX_VERY_STRONG_THRESHOLD:
             trend_strength = TrendStrengthEnum.VERY_STRONG
         elif adx_val >= cfg.ADX_STRONG_TREND_THRESHOLD:
             trend_strength = TrendStrengthEnum.STRONG
@@ -170,22 +189,27 @@ class MarketRegimeEngine:
             trend_strength = TrendStrengthEnum.NONE
 
         # ----------------------------------------------------
-        # 3. Volatility State Classification (Percentile-based)
+        # 3. Volatility State Classification (ATR% Percentile-based)
         # ----------------------------------------------------
         volatility_state = VolatilityStateEnum.NORMAL
-        if candles and len(candles) >= 10 and vol.atr is not None and last_close and last_close > 0:
+        if calc_candles and len(calc_candles) >= 24 and vol.atr is not None and last_close and last_close > 0:
             current_atr_pct = (vol.atr / last_close) * 100.0
 
-            lookback = min(len(candles), cfg.VOLATILITY_LOOKBACK_BARS)
-            subset_candles = candles[-lookback:]
-            hist_atr_pcts = []
-            for c in subset_candles:
-                if c.close > 0:
-                    candle_range_pct = ((c.high - c.low) / c.close) * 100.0
-                    hist_atr_pcts.append(candle_range_pct)
+            window_len = min(len(calc_candles), cfg.VOLATILITY_LOOKBACK_BARS + 14)
+            subset_candles = calc_candles[-window_len:]
+            highs_arr = np.array([c.high for c in subset_candles], dtype=np.float64)
+            lows_arr = np.array([c.low for c in subset_candles], dtype=np.float64)
+            closes_arr = np.array([c.close for c in subset_candles], dtype=np.float64)
+            atr_series = compute_atr(highs_arr, lows_arr, closes_arr, period=14)
 
-            if hist_atr_pcts:
-                arr = np.array(hist_atr_pcts)
+            hist_atr_pcts = [
+                float((atr_series[idx] / closes_arr[idx]) * 100.0)
+                for idx in range(len(subset_candles))
+                if np.isfinite(atr_series[idx]) and closes_arr[idx] > 0.0
+            ][-cfg.VOLATILITY_LOOKBACK_BARS :]
+
+            if len(hist_atr_pcts) >= 10:
+                arr = np.array(hist_atr_pcts, dtype=np.float64)
                 if np.max(arr) == np.min(arr) or np.ptp(arr) < 1e-4:
                     percentile = 0.50
                 else:
@@ -220,8 +244,8 @@ class MarketRegimeEngine:
         # ----------------------------------------------------
         # 4. Momentum State Classification
         # ----------------------------------------------------
-        rsi_val = mom.rsi or 50.0
-        macd_hist = mom.macd_histogram or 0.0
+        rsi_val = mom.rsi if mom.rsi is not None else 50.0
+        macd_hist = mom.macd_histogram if mom.macd_histogram is not None else 0.0
 
         if rsi_val >= cfg.RSI_OVERBOUGHT_THRESHOLD:
             momentum_state = MomentumStateEnum.VERY_POSITIVE
@@ -269,7 +293,7 @@ class MarketRegimeEngine:
         # ----------------------------------------------------
         # 5. Volume State Classification
         # ----------------------------------------------------
-        rvol = volume.relative_volume or 1.0
+        rvol = volume.relative_volume if volume.relative_volume is not None else 1.0
         if rvol >= 2.0:
             volume_state = VolumeStateEnum.HIGH_EXPANSION
             evidence.append(
@@ -289,7 +313,9 @@ class MarketRegimeEngine:
         # ----------------------------------------------------
         # 6. Overall Market Regime Synthesis
         # ----------------------------------------------------
-        if direction == DirectionEnum.BULLISH and trend_strength in [TrendStrengthEnum.MODERATE, TrendStrengthEnum.STRONG, TrendStrengthEnum.VERY_STRONG]:
+        if structure_state == StructureStateEnum.TRANSITION:
+            overall_regime = OverallRegimeEnum.TRANSITION
+        elif direction == DirectionEnum.BULLISH and trend_strength in [TrendStrengthEnum.MODERATE, TrendStrengthEnum.STRONG, TrendStrengthEnum.VERY_STRONG]:
             overall_regime = OverallRegimeEnum.TRENDING_BULLISH
         elif direction == DirectionEnum.BEARISH and trend_strength in [TrendStrengthEnum.MODERATE, TrendStrengthEnum.STRONG, TrendStrengthEnum.VERY_STRONG]:
             overall_regime = OverallRegimeEnum.TRENDING_BEARISH
@@ -297,10 +323,8 @@ class MarketRegimeEngine:
             overall_regime = OverallRegimeEnum.HIGH_VOLATILITY
         elif volatility_state == VolatilityStateEnum.VERY_LOW and trend_strength in [TrendStrengthEnum.NONE, TrendStrengthEnum.WEAK]:
             overall_regime = OverallRegimeEnum.LOW_VOLATILITY
-        elif direction == DirectionEnum.RANGE or trend_strength == TrendStrengthEnum.NONE:
+        elif direction == DirectionEnum.RANGE:
             overall_regime = OverallRegimeEnum.RANGING
-        elif structure_state == StructureStateEnum.TRANSITION:
-            overall_regime = OverallRegimeEnum.TRANSITION
         else:
             overall_regime = OverallRegimeEnum.UNCERTAIN
 

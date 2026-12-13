@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import List, Dict, Tuple, Optional, Any
 import numpy as np
 
-from app.data.schema import Candle, MarketDataQuality, QualityStatusEnum
+from app.data.schema import Candle, CandleStateEnum, MarketDataQuality, QualityStatusEnum
 from app.indicators.engine import IndicatorEngine
 from app.indicators.trend import compute_ema, compute_rolling_vwap, compute_adx, compute_supertrend
 from app.indicators.momentum import compute_rsi, compute_macd, compute_stoch_rsi, compute_roc
@@ -21,7 +21,15 @@ from app.indicators.base import (
     VolatilityIndicators, VolumeIndicators
 )
 from app.structure.config import default_structure_config
-from app.structure.models import SwingTypeEnum, SwingPoint, MarketStructureSnapshot, ZoneStatusEnum
+from app.structure.models import (
+    SwingTypeEnum,
+    SwingPoint,
+    StructureEvent,
+    StructureEventTypeEnum,
+    BreakQualityEnum,
+    MarketStructureSnapshot,
+    ZoneStatusEnum,
+)
 from app.structure.levels import cluster_support_resistance_zones
 from app.regime.engine import MarketRegimeEngine
 from app.signals.models import SignalDirectionEnum, SignalStatusEnum
@@ -79,15 +87,150 @@ class SignalForensicsEngine:
         (">2.0 ATR", 2.00, 999.0),
     ]
 
+    _TIMEFRAME_MS_MAP = {
+        "1m": 60_000,
+        "3m": 180_000,
+        "5m": 300_000,
+        "15m": 900_000,
+        "30m": 1_800_000,
+        "1h": 3_600_000,
+        "2h": 7_200_000,
+        "4h": 14_400_000,
+        "6h": 21_600_000,
+        "12h": 43_200_000,
+        "1d": 86_400_000,
+        "1w": 604_800_000,
+    }
+
+    @staticmethod
+    def _rankdata(values: List[float]) -> np.ndarray:
+        """Compute average-tie ranks (1..N) for exact Spearman rank correlation."""
+        indexed = sorted(enumerate(values), key=lambda item: item[1])
+        ranks = np.empty(len(values), dtype=np.float64)
+        k = 0
+        while k < len(indexed):
+            end = k
+            while end + 1 < len(indexed) and indexed[end + 1][1] == indexed[k][1]:
+                end += 1
+            avg_rank = (k + end) / 2.0 + 1.0
+            for m in range(k, end + 1):
+                ranks[indexed[m][0]] = avg_rank
+            k = end + 1
+        return ranks
+
+    @classmethod
+    def _spearman_corr(cls, x_vals: List[float], y_vals: List[float]) -> float:
+        """Compute true Spearman rank correlation on paired numeric sequences."""
+        if len(x_vals) < 3 or len(x_vals) != len(y_vals):
+            return 0.0
+        rx = cls._rankdata(x_vals)
+        ry = cls._rankdata(y_vals)
+        if np.std(rx) <= 1e-12 or np.std(ry) <= 1e-12:
+            return 0.0
+        corr = float(np.corrcoef(rx, ry)[0, 1])
+        return corr if np.isfinite(corr) else 0.0
+
+    @classmethod
+    def _resolve_symbol_timeframe(
+        cls,
+        candles: List[Candle],
+        dataset_metadata: Optional[Any],
+        symbol: Optional[str],
+        timeframe: Optional[str],
+    ) -> Tuple[str, str]:
+        meta_sym = None
+        meta_tf = None
+        if isinstance(dataset_metadata, dict):
+            meta_sym = dataset_metadata.get("symbol")
+            meta_tf = dataset_metadata.get("timeframe")
+        elif dataset_metadata is not None:
+            meta_sym = getattr(dataset_metadata, "symbol", None)
+            meta_tf = getattr(dataset_metadata, "timeframe", None)
+
+        candle_sym = getattr(candles[0], "symbol", None) if candles else None
+        candle_tf = getattr(candles[0], "timeframe", None) if candles else None
+
+        resolved_sym = str(symbol or meta_sym or candle_sym or "BTCUSDT").upper()
+        resolved_tf = str(timeframe or meta_tf or candle_tf or "15m")
+        return resolved_sym, resolved_tf
+
+    @classmethod
+    def _resolve_interval_ms(cls, timeframe: str, timestamps: np.ndarray) -> int:
+        if timeframe in cls._TIMEFRAME_MS_MAP:
+            return cls._TIMEFRAME_MS_MAP[timeframe]
+        if len(timestamps) >= 2:
+            diffs = np.diff(timestamps)
+            pos = diffs[diffs > 0]
+            if len(pos) > 0:
+                return int(np.median(pos))
+        return 900_000
+
+    @staticmethod
+    def _resolved_post(traces: List[ScoreTraceRecord], horizon: int) -> List[float]:
+        return [
+            float(t.post_returns[horizon])
+            for t in traces
+            if horizon in t.post_returns and t.post_returns[horizon] is not None
+        ]
+
     @classmethod
     def analyze(
         cls,
         candles: List[Candle],
         dataset_metadata: Optional[Any] = None,
+        symbol: Optional[str] = None,
+        timeframe: Optional[str] = None,
     ) -> ForensicsReport:
         t0 = time.time()
-        n = len(candles)
-        logger.info(f"SignalForensicsEngine: Starting analysis on {n} candles...")
+        closed_candles = [c for c in candles if c.is_closed or c.state == CandleStateEnum.CLOSED]
+        resolved_symbol, resolved_timeframe = cls._resolve_symbol_timeframe(
+            closed_candles or candles, dataset_metadata, symbol, timeframe
+        )
+        n = len(closed_candles)
+        logger.info(
+            f"SignalForensicsEngine: Starting analysis on {n} closed candles ({resolved_symbol} {resolved_timeframe})..."
+        )
+
+        candles = closed_candles
+        horizons = [1, 3, 5, 10, 20]
+
+        if n == 0:
+            sha_empty = DatasetManager.compute_dataset_hash(candles)
+            empty_timing = cls._compute_timing_forensics([], "COMBINED", horizons)
+            return ForensicsReport(
+                run_id=f"forensics_{resolved_symbol}_{resolved_timeframe}_{int(time.time())}",
+                symbol=resolved_symbol,
+                timeframe=resolved_timeframe,
+                dataset_id=f"{resolved_symbol}_{resolved_timeframe}_0_0_{sha_empty[:8]}",
+                dataset_sha256=sha_empty,
+                start_timestamp=0,
+                end_timestamp=0,
+                candle_count=0,
+                total_signals=0,
+                long_signals=0,
+                short_signals=0,
+                runtime_seconds=round(time.time() - t0, 2),
+                created_timestamp=int(time.time() * 1000),
+                score_traces_sample=[],
+                factor_performance=cls._compute_factor_performance([], horizons),
+                factor_monotonicity=cls._evaluate_factor_monotonicity([], horizons),
+                timing_long=cls._compute_timing_forensics([], "LONG_SETUP", horizons),
+                timing_short=cls._compute_timing_forensics([], "SHORT_SETUP", horizons),
+                timing_combined=empty_timing,
+                clustering=cls._compute_clustering_forensics([]),
+                regime_forensics=[],
+                structure_forensics=cls._compute_structure_forensics([], horizons),
+                sr_distance_forensics=cls._compute_sr_distance_forensics([], horizons),
+                conflict_forensics=[],
+                score_calibration=cls._compute_score_calibration([], horizons)[0],
+                score_monotonicity_grade="NON_MONOTONIC",
+                score_monotonicity_criteria="Insufficient closed candle history to compute calibration.",
+                partitions=[],
+                quarterly=[],
+                observed_facts=[f"No closed candles supplied for {resolved_symbol} {resolved_timeframe}."],
+                possible_explanations=["Insufficient historical dataset size."],
+                unproven_hypotheses=[],
+            )
 
         # 1. Extract price arrays & precompute indicators
         timestamps, highs, lows, closes, volumes = IndicatorEngine._extract_arrays(candles)
@@ -124,10 +267,9 @@ class SignalForensicsEngine:
         for i in range(n):
             j = i - right
             if j >= left:
-                c_atr_j = float(atr_arr[j]) if not np.isnan(atr_arr[j]) else 1.0
-                tol = cfg_struct.EQUAL_TOLERANCE_ATR * c_atr_j
+                c_atr_j = float(atr_arr[j]) if not np.isnan(atr_arr[j]) else 0.0
                 if (all(highs[j - k] <= highs[j] for k in range(1, left + 1)) and
-                        all(highs[j + k] <= highs[j] + tol for k in range(1, right + 1))):
+                        all(highs[j + k] < highs[j] for k in range(1, right + 1))):
                     sp = SwingPoint(
                         id=f"SH_{int(timestamps[j])}", type=SwingTypeEnum.SWING_HIGH,
                         price=float(highs[j]), swing_timestamp=int(timestamps[j]),
@@ -138,7 +280,7 @@ class SignalForensicsEngine:
                     acc_swings.append(sp)
                     confirmed_shs.append(sp)
                 if (all(lows[j - k] >= lows[j] for k in range(1, left + 1)) and
-                        all(lows[j + k] >= lows[j] - tol for k in range(1, right + 1))):
+                        all(lows[j + k] > lows[j] for k in range(1, right + 1))):
                     sp = SwingPoint(
                         id=f"SL_{int(timestamps[j])}", type=SwingTypeEnum.SWING_LOW,
                         price=float(lows[j]), swing_timestamp=int(timestamps[j]),
@@ -154,11 +296,16 @@ class SignalForensicsEngine:
 
         # 3. Generate detailed ScoreTraceRecords with Pre- and Post-Returns
         traces: List[ScoreTraceRecord] = []
-        interval_ms = 900000  # 15m
+        interval_ms = cls._resolve_interval_ms(resolved_timeframe, timestamps)
         seen_ts = set()
         gap_count = duplicate_count = invalid_count = 0
         prev_ts_clean = None
-        horizons = [1, 3, 5, 10, 20]
+        last_struct_idx: Optional[int] = None
+        last_struct_event: str = "NO_RECENT_EVENT"
+        broken_bos_ids: set[str] = set()
+        broken_choch_ids: set[str] = set()
+        recent_bos_events: List[StructureEvent] = []
+        recent_choch_events: List[StructureEvent] = []
 
         for i in range(n):
             ts_i = int(timestamps[i])
@@ -174,15 +321,125 @@ class SignalForensicsEngine:
                 seen_ts.add(ts_i)
                 prev_ts_clean = ts_i
 
+            cur_atr_raw = float(atr_arr[i]) if not np.isnan(atr_arr[i]) else 0.0
+            close = float(closes[i])
+
+            # Causal BOS & CHoCH attribution across all bars
+            n_sh_cur = sh_snap[i]
+            n_sl_cur = sl_snap[i]
+            avail_shs = [s for s in confirmed_shs[:n_sh_cur] if s.id not in broken_bos_ids]
+            avail_sls = [s for s in confirmed_sls[:n_sl_cur] if s.id not in broken_bos_ids]
+
+            if n_sh_cur >= 2 and n_sl_cur >= 2:
+                prev_sh_c, latest_sh_c = confirmed_shs[n_sh_cur - 2], confirmed_shs[n_sh_cur - 1]
+                prev_sl_c, latest_sl_c = confirmed_sls[n_sl_cur - 2], confirmed_sls[n_sl_cur - 1]
+                if latest_sh_c.price < prev_sh_c.price and latest_sl_c.price < prev_sl_c.price:
+                    if close > latest_sh_c.price and latest_sh_c.id not in broken_choch_ids:
+                        broken_choch_ids.add(latest_sh_c.id)
+                        last_struct_idx = i
+                        last_struct_event = StructureEventTypeEnum.BULLISH_CHOCH.value
+                        recent_choch_events.append(
+                            StructureEvent(
+                                event_id=f"CHOCH_BULL_{latest_sh_c.id}_{ts_i}",
+                                event_type=StructureEventTypeEnum.BULLISH_CHOCH,
+                                broken_swing_id=latest_sh_c.id,
+                                broken_level=latest_sh_c.price,
+                                break_timestamp=ts_i,
+                                confirmation_timestamp=int(candles[i].close_time or ts_i),
+                                close_price=close,
+                                break_distance=float(close - latest_sh_c.price),
+                                atr_normalized_distance=float((close - latest_sh_c.price) / cur_atr_raw) if cur_atr_raw > 0 else 0.0,
+                                volume_ratio=float(rvol_arr[i]) if np.isfinite(rvol_arr[i]) else 1.0,
+                                candle_body_ratio=float(abs(close - candles[i].open) / max(1e-8, highs[i] - lows[i])),
+                                break_quality=BreakQualityEnum.NORMAL_BREAK,
+                                is_confirmed=True,
+                            )
+                        )
+                elif latest_sh_c.price > prev_sh_c.price and latest_sl_c.price > prev_sl_c.price:
+                    if close < latest_sl_c.price and latest_sl_c.id not in broken_choch_ids:
+                        broken_choch_ids.add(latest_sl_c.id)
+                        last_struct_idx = i
+                        last_struct_event = StructureEventTypeEnum.BEARISH_CHOCH.value
+                        recent_choch_events.append(
+                            StructureEvent(
+                                event_id=f"CHOCH_BEAR_{latest_sl_c.id}_{ts_i}",
+                                event_type=StructureEventTypeEnum.BEARISH_CHOCH,
+                                broken_swing_id=latest_sl_c.id,
+                                broken_level=latest_sl_c.price,
+                                break_timestamp=ts_i,
+                                confirmation_timestamp=int(candles[i].close_time or ts_i),
+                                close_price=close,
+                                break_distance=float(latest_sl_c.price - close),
+                                atr_normalized_distance=float((latest_sl_c.price - close) / cur_atr_raw) if cur_atr_raw > 0 else 0.0,
+                                volume_ratio=float(rvol_arr[i]) if np.isfinite(rvol_arr[i]) else 1.0,
+                                candle_body_ratio=float(abs(close - candles[i].open) / max(1e-8, highs[i] - lows[i])),
+                                break_quality=BreakQualityEnum.NORMAL_BREAK,
+                                is_confirmed=True,
+                            )
+                        )
+
+            if avail_shs and close > avail_shs[-1].price:
+                latest_sh = avail_shs[-1]
+                broken_bos_ids.add(latest_sh.id)
+                for s in avail_shs:
+                    if s.price <= latest_sh.price:
+                        broken_bos_ids.add(s.id)
+                if last_struct_idx != i:
+                    last_struct_idx = i
+                    last_struct_event = StructureEventTypeEnum.BULLISH_BOS.value
+                recent_bos_events.append(
+                    StructureEvent(
+                        event_id=f"BOS_BULL_{latest_sh.id}_{ts_i}",
+                        event_type=StructureEventTypeEnum.BULLISH_BOS,
+                        broken_swing_id=latest_sh.id,
+                        broken_level=latest_sh.price,
+                        break_timestamp=ts_i,
+                        confirmation_timestamp=int(candles[i].close_time or ts_i),
+                        close_price=close,
+                        break_distance=float(close - latest_sh.price),
+                        atr_normalized_distance=float((close - latest_sh.price) / cur_atr_raw) if cur_atr_raw > 0 else 0.0,
+                        volume_ratio=float(rvol_arr[i]) if np.isfinite(rvol_arr[i]) else 1.0,
+                        candle_body_ratio=float(abs(close - candles[i].open) / max(1e-8, highs[i] - lows[i])),
+                        break_quality=BreakQualityEnum.NORMAL_BREAK,
+                        is_confirmed=True,
+                    )
+                )
+
+            if avail_sls and close < avail_sls[-1].price:
+                latest_sl = avail_sls[-1]
+                broken_bos_ids.add(latest_sl.id)
+                for s in avail_sls:
+                    if s.price >= latest_sl.price:
+                        broken_bos_ids.add(s.id)
+                if last_struct_idx != i:
+                    last_struct_idx = i
+                    last_struct_event = StructureEventTypeEnum.BEARISH_BOS.value
+                recent_bos_events.append(
+                    StructureEvent(
+                        event_id=f"BOS_BEAR_{latest_sl.id}_{ts_i}",
+                        event_type=StructureEventTypeEnum.BEARISH_BOS,
+                        broken_swing_id=latest_sl.id,
+                        broken_level=latest_sl.price,
+                        break_timestamp=ts_i,
+                        confirmation_timestamp=int(candles[i].close_time or ts_i),
+                        close_price=close,
+                        break_distance=float(latest_sl.price - close),
+                        atr_normalized_distance=float((latest_sl.price - close) / cur_atr_raw) if cur_atr_raw > 0 else 0.0,
+                        volume_ratio=float(rvol_arr[i]) if np.isfinite(rvol_arr[i]) else 1.0,
+                        candle_body_ratio=float(abs(close - candles[i].open) / max(1e-8, highs[i] - lows[i])),
+                        break_quality=BreakQualityEnum.NORMAL_BREAK,
+                        is_confirmed=True,
+                    )
+                )
+
             if i < 200 - 1:
                 continue
 
-            cur_atr = float(atr_arr[i]) if not np.isnan(atr_arr[i]) else 1.0
+            cur_atr = cur_atr_raw if cur_atr_raw > 0 else 1.0
             vsma = float(vol_sma_arr[i]) if not np.isnan(vol_sma_arr[i]) and vol_sma_arr[i] > 0 else float(volumes[i] or 1.0)
-            close = float(closes[i])
 
             indicators = IndicatorSnapshot(
-                symbol="BTCUSDT", timeframe="15m",
+                symbol=resolved_symbol, timeframe=resolved_timeframe,
                 timestamp=int(candles[i].close_time if candles[i].close_time else ts_i),
                 is_confirmed=True,
                 trend=TrendIndicators(
@@ -232,17 +489,17 @@ class SignalForensicsEngine:
             sup_zones, res_zones = cluster_support_resistance_zones([candles[i]], recent_swings, cur_atr, cfg_struct)
 
             structure = MarketStructureSnapshot(
-                symbol="BTCUSDT", timeframe="15m", timestamp=int(timestamps[i]),
+                symbol=resolved_symbol, timeframe=resolved_timeframe, timestamp=int(timestamps[i]),
                 is_confirmed=True, structure_direction=direction,
                 active_structural_high=active_sh, active_structural_low=active_sl,
                 confirmed_swings=recent_swings, developing_swings=[],
-                bos_events=[], choch_events=[],
+                bos_events=recent_bos_events[-10:], choch_events=recent_choch_events[-10:],
                 support_zones=sup_zones, resistance_zones=res_zones,
                 structure_engine_version=cfg_struct.structure_engine_version,
                 structure_config_version=cfg_struct.structure_config_version,
             )
 
-            regime_start = max(0, i - VOL_LOOKBACK + 1)
+            regime_start = max(0, i - (VOL_LOOKBACK + 14) + 1)
             regime = MarketRegimeEngine.classify(
                 candles=candles[regime_start:i + 1], indicators=indicators,
                 structure_state=structure.structure_direction, is_confirmed=True,
@@ -250,7 +507,7 @@ class SignalForensicsEngine:
 
             q_status = QualityStatusEnum.HEALTHY if (gap_count == 0 and duplicate_count == 0 and invalid_count == 0) else QualityStatusEnum.WARNING
             quality = MarketDataQuality(
-                symbol="BTCUSDT", timeframe="15m",
+                symbol=resolved_symbol, timeframe=resolved_timeframe,
                 status=q_status, latest_timestamp=ts_i,
                 candle_count=i + 1, duplicate_count=duplicate_count,
                 gap_count=gap_count, invalid_count=invalid_count,
@@ -265,38 +522,51 @@ class SignalForensicsEngine:
             if sig.direction in [SignalDirectionEnum.LONG_SETUP, SignalDirectionEnum.SHORT_SETUP] and sig.status == SignalStatusEnum.VALID:
                 is_long = (sig.direction == SignalDirectionEnum.LONG_SETUP)
 
-                # Pre-returns (prior to signal candle)
+                # Pre-returns (prior to signal candle; omit missing warmup bars)
                 pre_ret = {}
                 for h in horizons:
-                    if i - h >= 0:
+                    if i - h >= 0 and closes[i - h] > 0:
                         pre_ret[h] = round(float((close - closes[i - h]) / closes[i - h]), 6)
-                    else:
-                        pre_ret[h] = 0.0
 
-                # Post-returns (future analytical forward return)
+                # Post-returns & true intra-horizon MFE/MAE (omit incomplete future tails)
                 post_ret = {}
-                for h in horizons:
-                    if i + h < n:
-                        fut_c = closes[i + h]
-                        fwd = (fut_c - close) / close if is_long else (close - fut_c) / close
-                        post_ret[h] = round(float(fwd), 6)
-                    else:
-                        post_ret[h] = 0.0
+                post_mfe = {}
+                post_mae = {}
+                if close > 0:
+                    for h in horizons:
+                        if i + h < n:
+                            fut_c = closes[i + h]
+                            fwd = (fut_c - close) / close if is_long else (close - fut_c) / close
+                            post_ret[h] = round(float(fwd), 6)
+                            win_hi = float(np.max(highs[i + 1 : i + h + 1]))
+                            win_lo = float(np.min(lows[i + 1 : i + h + 1]))
+                            if is_long:
+                                post_mfe[h] = round(float(max(0.0, (win_hi - close) / close)), 6)
+                                post_mae[h] = round(float(min(0.0, (win_lo - close) / close)), 6)
+                            else:
+                                post_mfe[h] = round(float(max(0.0, (close - win_lo) / close)), 6)
+                                post_mae[h] = round(float(min(0.0, (close - win_hi) / close)), 6)
 
                 # Nearest S/R distance
                 near_res = None
                 near_sup = None
-                if res_zones:
+                if res_zones and cur_atr_raw > 0:
                     active_res = [rz for rz in res_zones if rz.status != ZoneStatusEnum.BROKEN and rz.price_low >= close]
                     if active_res:
-                        near_res = round(float((min(rz.price_low for rz in active_res) - close) / cur_atr), 3)
-                if sup_zones:
+                        near_res = round(float((min(rz.price_low for rz in active_res) - close) / cur_atr_raw), 3)
+                if sup_zones and cur_atr_raw > 0:
                     active_sup = [sz for sz in sup_zones if sz.status != ZoneStatusEnum.BROKEN and sz.price_high <= close]
                     if active_sup:
-                        near_sup = round(float((close - max(sz.price_high for sz in active_sup)) / cur_atr), 3)
+                        near_sup = round(float((close - max(sz.price_high for sz in active_sup)) / cur_atr_raw), 3)
+
+                trace_struct_event = (
+                    last_struct_event
+                    if last_struct_idx is not None and (i - last_struct_idx) <= 5
+                    else "NO_RECENT_EVENT"
+                )
 
                 traces.append(ScoreTraceRecord(
-                    signal_id=f"BTCUSDT_15m_{ts_i}_{sig.direction.value}",
+                    signal_id=f"{resolved_symbol}_{resolved_timeframe}_{ts_i}_{sig.direction.value}",
                     candle_index=i,
                     timestamp=ts_i,
                     close_price=close,
@@ -320,12 +590,14 @@ class SignalForensicsEngine:
                     net_score=sig.score,
                     pre_returns=pre_ret,
                     post_returns=post_ret,
+                    post_mfe=post_mfe,
+                    post_mae=post_mae,
                     regime_at_signal=regime.overall_regime.value if hasattr(regime.overall_regime, "value") else str(regime.overall_regime),
                     structure_at_signal=structure.structure_direction,
                     volatility_at_signal=regime.volatility_state.value if hasattr(regime.volatility_state, "value") else str(regime.volatility_state),
                     nearest_res_distance_atr=near_res,
                     nearest_sup_distance_atr=near_sup,
-                    recent_structural_event="NO_RECENT_EVENT",
+                    recent_structural_event=trace_struct_event,
                     conflicts_present=[c.conflict_id for c in sig.conflicts],
                 ))
 
@@ -362,7 +634,16 @@ class SignalForensicsEngine:
 
         # 12. Final Research Diagnosis (3 distinct sections)
         facts, explanations, hypotheses = cls._build_research_diagnosis(
-            traces, timing_long, timing_short, score_calibration, score_mono_grade, factor_mono
+            traces,
+            timing_long,
+            timing_short,
+            score_calibration,
+            score_mono_grade,
+            factor_mono,
+            clustering,
+            quarterly,
+            resolved_symbol,
+            resolved_timeframe,
         )
 
         elapsed = round(time.time() - t0, 2)
@@ -375,10 +656,10 @@ class SignalForensicsEngine:
         short_cnt = sum(1 for t in traces if t.direction == "SHORT_SETUP")
 
         return ForensicsReport(
-            run_id=f"forensics_BTCUSDT_15m_{int(time.time())}",
-            symbol="BTCUSDT",
-            timeframe="15m",
-            dataset_id=f"BTCUSDT_15m_{start_ts}_{end_ts}_{sha256[:8]}",
+            run_id=f"forensics_{resolved_symbol}_{resolved_timeframe}_{int(time.time())}",
+            symbol=resolved_symbol,
+            timeframe=resolved_timeframe,
+            dataset_id=f"{resolved_symbol}_{resolved_timeframe}_{start_ts}_{end_ts}_{sha256[:8]}",
             dataset_sha256=sha256,
             start_timestamp=start_ts,
             end_timestamp=end_ts,
@@ -423,15 +704,16 @@ class SignalForensicsEngine:
 
                 outcomes_by_h = {}
                 for h in horizons:
-                    if sample_cnt > 0:
-                        rets = [t.post_returns.get(h, 0.0) for t in bin_traces]
-                        arr = np.array(rets)
+                    rets = cls._resolved_post(bin_traces, h)
+                    n_h = len(rets)
+                    if n_h > 0:
+                        arr = np.array(rets, dtype=np.float64)
                         pos_cnt = sum(1 for r in rets if r > 1e-4)
                         outcomes_by_h[h] = {
                             "mean": round(float(np.mean(arr)), 6),
                             "median": round(float(np.median(arr)), 6),
-                            "positive_ratio": round(pos_cnt / sample_cnt, 4),
-                            "sample_count": sample_cnt,
+                            "positive_ratio": round(pos_cnt / n_h, 4),
+                            "sample_count": n_h,
                         }
                     else:
                         outcomes_by_h[h] = {"mean": 0.0, "median": 0.0, "positive_ratio": 0.0, "sample_count": 0}
@@ -457,36 +739,37 @@ class SignalForensicsEngine:
             attr = f"{f.lower()}_score"
             for h in [5, 10]:
                 bin_medians = {}
-                med_list = []
-                for label, lo, hi in cls.FACTOR_BINS:
+                pop_indices = []
+                pop_meds = []
+                for idx_bin, (label, lo, hi) in enumerate(cls.FACTOR_BINS):
                     b_traces = [t for t in traces if (lo <= getattr(t, attr) < hi or (hi == 100.0 and getattr(t, attr) == 100.0))]
-                    if b_traces:
-                        med = float(np.median([t.post_returns.get(h, 0.0) for t in b_traces]))
+                    b_vals = cls._resolved_post(b_traces, h)
+                    if b_vals:
+                        med = float(np.median(b_vals))
+                        pop_indices.append(float(idx_bin))
+                        pop_meds.append(med)
+                        bin_medians[label] = round(med, 6)
                     else:
-                        med = 0.0
-                    bin_medians[label] = round(med, 6)
-                    med_list.append(med)
+                        bin_medians[label] = 0.0
 
-                x = np.arange(len(med_list))
-                y = np.array(med_list)
-                if np.std(y) > 1e-8:
-                    corr = float(np.corrcoef(x, y)[0, 1])
-                else:
-                    corr = 0.0
+                corr = cls._spearman_corr(pop_indices, pop_meds)
 
-                diffs = np.diff(med_list)
-                if all(d >= 0 for d in diffs) or corr >= 0.90:
+                diffs = np.diff(pop_meds) if len(pop_meds) >= 2 else np.array([])
+                if len(pop_meds) < 3:
+                    grade = "NON_MONOTONIC"
+                    crit = "Insufficient populated factor bins (< 3) to assess Spearman rank monotonicity."
+                elif all(d >= 0 for d in diffs) or corr >= 0.90:
                     grade = "MONOTONIC"
-                    crit = "Strictly increasing median forward return across all ordered factor bins."
+                    crit = "Strictly non-decreasing Spearman rank ordering across populated factor bins."
                 elif corr >= 0.35:
                     grade = "WEAKLY_MONOTONIC"
-                    crit = "Positive overall directional trend across factor bins with minor reversals."
+                    crit = "Positive Spearman rank correlation across populated factor bins with minor reversals."
                 elif corr <= -0.35:
                     grade = "INVERSE"
-                    crit = "Negative rank correlation: higher factor scores correspond to lower forward returns."
+                    crit = "Negative Spearman rank correlation: higher factor scores correspond to lower forward returns."
                 else:
                     grade = "NON_MONOTONIC"
-                    crit = "No consistent directional relationship between factor score magnitude and future return."
+                    crit = "No consistent directional rank relationship between factor score magnitude and future return."
 
                 evals.append(FactorMonotonicityEvaluation(
                     factor_name=f,
@@ -514,23 +797,37 @@ class SignalForensicsEngine:
         corrs = {}
 
         for h in horizons:
-            pre_vals = [t.pre_returns.get(h, 0.0) for t in filtered]
-            post_vals = [t.post_returns.get(h, 0.0) for t in filtered]
+            pre_vals = [float(t.pre_returns[h]) for t in filtered if h in t.pre_returns and t.pre_returns[h] is not None]
+            post_vals = cls._resolved_post(filtered, h)
+            paired = [
+                (float(t.pre_returns[h]), float(t.post_returns[h]))
+                for t in filtered
+                if h in t.pre_returns and h in t.post_returns
+            ]
 
-            if pre_vals and post_vals:
-                pre_arr = np.array(pre_vals)
-                post_arr = np.array(post_vals)
+            if pre_vals:
+                pre_arr = np.array(pre_vals, dtype=np.float64)
                 pre_means[h] = round(float(np.mean(pre_arr)), 6)
                 pre_meds[h] = round(float(np.median(pre_arr)), 6)
+            else:
+                pre_means[h] = pre_meds[h] = 0.0
+
+            if post_vals:
+                post_arr = np.array(post_vals, dtype=np.float64)
                 post_means[h] = round(float(np.mean(post_arr)), 6)
                 post_meds[h] = round(float(np.median(post_arr)), 6)
+            else:
+                post_means[h] = post_meds[h] = 0.0
 
-                if np.std(pre_arr) > 1e-8 and np.std(post_arr) > 1e-8:
-                    corrs[h] = round(float(np.corrcoef(pre_arr, post_arr)[0, 1]), 4)
+            if len(paired) >= 3:
+                p_pre = np.array([p[0] for p in paired], dtype=np.float64)
+                p_post = np.array([p[1] for p in paired], dtype=np.float64)
+                if np.std(p_pre) > 1e-8 and np.std(p_post) > 1e-8:
+                    corrs[h] = round(float(np.corrcoef(p_pre, p_post)[0, 1]), 4)
                 else:
                     corrs[h] = 0.0
             else:
-                pre_means[h] = pre_meds[h] = post_means[h] = post_meds[h] = corrs[h] = 0.0
+                corrs[h] = 0.0
 
         h5_pre = pre_meds.get(5, 0.0)
         h5_post = post_meds.get(5, 0.0)
@@ -661,14 +958,20 @@ class SignalForensicsEngine:
             s_cnt = sum(1 for t in r_traces if t.direction == "SHORT_SETUP")
             warning = "INSUFFICIENT_SAMPLE" if cnt < 10 else ("SMALL_SAMPLE" if cnt < 30 else "VALID")
 
-            h1_med = float(np.median([t.post_returns.get(1, 0.0) for t in r_traces])) if cnt > 0 else 0.0
-            h3_med = float(np.median([t.post_returns.get(3, 0.0) for t in r_traces])) if cnt > 0 else 0.0
-            h5_med = float(np.median([t.post_returns.get(5, 0.0) for t in r_traces])) if cnt > 0 else 0.0
-            h10_med = float(np.median([t.post_returns.get(10, 0.0) for t in r_traces])) if cnt > 0 else 0.0
-            h20_med = float(np.median([t.post_returns.get(20, 0.0) for t in r_traces])) if cnt > 0 else 0.0
+            h1_vals = cls._resolved_post(r_traces, 1)
+            h3_vals = cls._resolved_post(r_traces, 3)
+            h5_vals = cls._resolved_post(r_traces, 5)
+            h10_vals = cls._resolved_post(r_traces, 10)
+            h20_vals = cls._resolved_post(r_traces, 20)
 
-            h5_pos = float(sum(1 for t in r_traces if t.post_returns.get(5, 0.0) > 1e-4) / cnt * 100) if cnt > 0 else 0.0
-            h10_pos = float(sum(1 for t in r_traces if t.post_returns.get(10, 0.0) > 1e-4) / cnt * 100) if cnt > 0 else 0.0
+            h1_med = float(np.median(h1_vals)) if h1_vals else 0.0
+            h3_med = float(np.median(h3_vals)) if h3_vals else 0.0
+            h5_med = float(np.median(h5_vals)) if h5_vals else 0.0
+            h10_med = float(np.median(h10_vals)) if h10_vals else 0.0
+            h20_med = float(np.median(h20_vals)) if h20_vals else 0.0
+
+            h5_pos = float(sum(1 for v in h5_vals if v > 1e-4) / len(h5_vals) * 100) if h5_vals else 0.0
+            h10_pos = float(sum(1 for v in h10_vals if v > 1e-4) / len(h10_vals) * 100) if h10_vals else 0.0
 
             result.append(RegimeForensicsRecord(
                 regime_name=r,
@@ -703,15 +1006,18 @@ class SignalForensicsEngine:
             s_cnt = sum(1 for t in s_traces if t.direction == "SHORT_SETUP")
             warning = "INSUFFICIENT_SAMPLE" if cnt < 10 else ("SMALL_SAMPLE" if cnt < 30 else "VALID")
 
-            if cnt > 0:
-                h1_med = float(np.median([t.post_returns.get(1, 0.0) for t in s_traces]))
-                h3_med = float(np.median([t.post_returns.get(3, 0.0) for t in s_traces]))
-                h5_med = float(np.median([t.post_returns.get(5, 0.0) for t in s_traces]))
-                h10_med = float(np.median([t.post_returns.get(10, 0.0) for t in s_traces]))
-                h20_med = float(np.median([t.post_returns.get(20, 0.0) for t in s_traces]))
-                h5_pos = float(sum(1 for t in s_traces if t.post_returns.get(5, 0.0) > 1e-4) / cnt * 100)
-            else:
-                h1_med = h3_med = h5_med = h10_med = h20_med = h5_pos = 0.0
+            h1_v = cls._resolved_post(s_traces, 1)
+            h3_v = cls._resolved_post(s_traces, 3)
+            h5_v = cls._resolved_post(s_traces, 5)
+            h10_v = cls._resolved_post(s_traces, 10)
+            h20_v = cls._resolved_post(s_traces, 20)
+
+            h1_med = float(np.median(h1_v)) if h1_v else 0.0
+            h3_med = float(np.median(h3_v)) if h3_v else 0.0
+            h5_med = float(np.median(h5_v)) if h5_v else 0.0
+            h10_med = float(np.median(h10_v)) if h10_v else 0.0
+            h20_med = float(np.median(h20_v)) if h20_v else 0.0
+            h5_pos = float(sum(1 for v in h5_v if v > 1e-4) / len(h5_v) * 100) if h5_v else 0.0
 
             result.append(StructureForensicsRecord(
                 event_category=cat,
@@ -738,15 +1044,18 @@ class SignalForensicsEngine:
             cnt = len(long_traces)
             warning = "INSUFFICIENT_SAMPLE" if cnt < 10 else ("SMALL_SAMPLE" if cnt < 30 else "VALID")
 
-            if cnt > 0:
-                h1_med = float(np.median([t.post_returns.get(1, 0.0) for t in long_traces]))
-                h3_med = float(np.median([t.post_returns.get(3, 0.0) for t in long_traces]))
-                h5_med = float(np.median([t.post_returns.get(5, 0.0) for t in long_traces]))
-                h10_med = float(np.median([t.post_returns.get(10, 0.0) for t in long_traces]))
-                h20_med = float(np.median([t.post_returns.get(20, 0.0) for t in long_traces]))
-                h5_pos = float(sum(1 for t in long_traces if t.post_returns.get(5, 0.0) > 1e-4) / cnt * 100)
-            else:
-                h1_med = h3_med = h5_med = h10_med = h20_med = h5_pos = 0.0
+            h1_v = cls._resolved_post(long_traces, 1)
+            h3_v = cls._resolved_post(long_traces, 3)
+            h5_v = cls._resolved_post(long_traces, 5)
+            h10_v = cls._resolved_post(long_traces, 10)
+            h20_v = cls._resolved_post(long_traces, 20)
+
+            h1_med = float(np.median(h1_v)) if h1_v else 0.0
+            h3_med = float(np.median(h3_v)) if h3_v else 0.0
+            h5_med = float(np.median(h5_v)) if h5_v else 0.0
+            h10_med = float(np.median(h10_v)) if h10_v else 0.0
+            h20_med = float(np.median(h20_v)) if h20_v else 0.0
+            h5_pos = float(sum(1 for v in h5_v if v > 1e-4) / len(h5_v) * 100) if h5_v else 0.0
 
             result.append(SRDistanceForensicsRecord(
                 distance_bucket=label,
@@ -774,10 +1083,13 @@ class SignalForensicsEngine:
             if cnt == 0:
                 continue
 
-            h1_med = float(np.median([t.post_returns.get(1, 0.0) for t in c_traces]))
-            h5_med = float(np.median([t.post_returns.get(5, 0.0) for t in c_traces]))
-            h10_med = float(np.median([t.post_returns.get(10, 0.0) for t in c_traces]))
-            h5_pos = float(sum(1 for t in c_traces if t.post_returns.get(5, 0.0) > 1e-4) / cnt * 100)
+            h1_v = cls._resolved_post(c_traces, 1)
+            h5_v = cls._resolved_post(c_traces, 5)
+            h10_v = cls._resolved_post(c_traces, 10)
+            h1_med = float(np.median(h1_v)) if h1_v else 0.0
+            h5_med = float(np.median(h5_v)) if h5_v else 0.0
+            h10_med = float(np.median(h10_v)) if h10_v else 0.0
+            h5_pos = float(sum(1 for v in h5_v if v > 1e-4) / len(h5_v) * 100) if h5_v else 0.0
             mean_pen = float(np.mean([t.conflict_penalty for t in c_traces]))
 
             assess = "EFFECTIVE_PENALTY" if h5_med < -0.0003 else "NEUTRAL_EFFECT"
@@ -799,8 +1111,8 @@ class SignalForensicsEngine:
     @classmethod
     def _compute_score_calibration(cls, traces: List[ScoreTraceRecord], horizons: List[int]) -> Tuple[List[ScoreCalibrationRecord], str, str]:
         records: List[ScoreCalibrationRecord] = []
-        pos_medians = []
-        neg_medians = []
+        pos_indices: List[float] = []
+        pos_medians: List[float] = []
 
         for label, lo, hi in cls.SCORE_BINS:
             is_long = (lo >= 0)
@@ -809,21 +1121,23 @@ class SignalForensicsEngine:
             cnt = len(b_traces)
             warning = "INSUFFICIENT_SAMPLE" if cnt < 10 else ("SMALL_SAMPLE" if cnt < 30 else "VALID")
 
-            if cnt > 0:
-                h1_med = float(np.median([t.post_returns.get(1, 0.0) for t in b_traces]))
-                h3_med = float(np.median([t.post_returns.get(3, 0.0) for t in b_traces]))
-                h5_med = float(np.median([t.post_returns.get(5, 0.0) for t in b_traces]))
-                h10_med = float(np.median([t.post_returns.get(10, 0.0) for t in b_traces]))
-                h20_med = float(np.median([t.post_returns.get(20, 0.0) for t in b_traces]))
-                h5_pos = float(sum(1 for t in b_traces if t.post_returns.get(5, 0.0) > 1e-4) / cnt * 100)
-                h10_pos = float(sum(1 for t in b_traces if t.post_returns.get(10, 0.0) > 1e-4) / cnt * 100)
+            h1_v = cls._resolved_post(b_traces, 1)
+            h3_v = cls._resolved_post(b_traces, 3)
+            h5_v = cls._resolved_post(b_traces, 5)
+            h10_v = cls._resolved_post(b_traces, 10)
+            h20_v = cls._resolved_post(b_traces, 20)
 
-                if is_long:
-                    pos_medians.append(h5_med)
-                else:
-                    neg_medians.append(h5_med)
-            else:
-                h1_med = h3_med = h5_med = h10_med = h20_med = h5_pos = h10_pos = 0.0
+            h1_med = float(np.median(h1_v)) if h1_v else 0.0
+            h3_med = float(np.median(h3_v)) if h3_v else 0.0
+            h5_med = float(np.median(h5_v)) if h5_v else 0.0
+            h10_med = float(np.median(h10_v)) if h10_v else 0.0
+            h20_med = float(np.median(h20_v)) if h20_v else 0.0
+            h5_pos = float(sum(1 for v in h5_v if v > 1e-4) / len(h5_v) * 100) if h5_v else 0.0
+            h10_pos = float(sum(1 for v in h10_v if v > 1e-4) / len(h10_v) * 100) if h10_v else 0.0
+
+            if is_long and h5_v:
+                pos_indices.append(lo)
+                pos_medians.append(h5_med)
 
             records.append(ScoreCalibrationRecord(
                 score_bucket=label,
@@ -839,10 +1153,7 @@ class SignalForensicsEngine:
                 h10_positive_rate=round(h10_pos, 2),
             ))
 
-        if len(pos_medians) >= 3:
-            corr_pos = float(np.corrcoef(np.arange(len(pos_medians)), np.array(pos_medians))[0, 1])
-        else:
-            corr_pos = 0.0
+        corr_pos = cls._spearman_corr(pos_indices, pos_medians)
 
         if corr_pos >= 0.85:
             grade = "MONOTONIC"
@@ -880,14 +1191,15 @@ class SignalForensicsEngine:
             days = max(1, (t_e - t_s) / (1000 * 86400))
             c_cnt = int(np.sum((timestamps >= t_s) & (timestamps <= t_e)))
 
-            if cnt > 0:
-                h1_med = float(np.median([t.post_returns.get(1, 0.0) for t in p_traces]))
-                h5_med = float(np.median([t.post_returns.get(5, 0.0) for t in p_traces]))
-                h10_med = float(np.median([t.post_returns.get(10, 0.0) for t in p_traces]))
-                h20_med = float(np.median([t.post_returns.get(20, 0.0) for t in p_traces]))
-                h5_pos = float(sum(1 for t in p_traces if t.post_returns.get(5, 0.0) > 1e-4) / cnt * 100)
-            else:
-                h1_med = h5_med = h10_med = h20_med = h5_pos = 0.0
+            h1_v = cls._resolved_post(p_traces, 1)
+            h5_v = cls._resolved_post(p_traces, 5)
+            h10_v = cls._resolved_post(p_traces, 10)
+            h20_v = cls._resolved_post(p_traces, 20)
+            h1_med = float(np.median(h1_v)) if h1_v else 0.0
+            h5_med = float(np.median(h5_v)) if h5_v else 0.0
+            h10_med = float(np.median(h10_v)) if h10_v else 0.0
+            h20_med = float(np.median(h20_v)) if h20_v else 0.0
+            h5_pos = float(sum(1 for v in h5_v if v > 1e-4) / len(h5_v) * 100) if h5_v else 0.0
 
             result.append(PartitionForensicsRecord(
                 partition_name=name,
@@ -928,14 +1240,15 @@ class SignalForensicsEngine:
             t_e = max(t.timestamp for t in q_traces)
             days = max(1, (t_e - t_s) / (1000 * 86400))
 
-            if cnt > 0:
-                h1_med = float(np.median([t.post_returns.get(1, 0.0) for t in q_traces]))
-                h5_med = float(np.median([t.post_returns.get(5, 0.0) for t in q_traces]))
-                h10_med = float(np.median([t.post_returns.get(10, 0.0) for t in q_traces]))
-                h20_med = float(np.median([t.post_returns.get(20, 0.0) for t in q_traces]))
-                h5_pos = float(sum(1 for t in q_traces if t.post_returns.get(5, 0.0) > 1e-4) / cnt * 100)
-            else:
-                h1_med = h5_med = h10_med = h20_med = h5_pos = 0.0
+            h1_v = cls._resolved_post(q_traces, 1)
+            h5_v = cls._resolved_post(q_traces, 5)
+            h10_v = cls._resolved_post(q_traces, 10)
+            h20_v = cls._resolved_post(q_traces, 20)
+            h1_med = float(np.median(h1_v)) if h1_v else 0.0
+            h5_med = float(np.median(h5_v)) if h5_v else 0.0
+            h10_med = float(np.median(h10_v)) if h10_v else 0.0
+            h20_med = float(np.median(h20_v)) if h20_v else 0.0
+            h5_pos = float(sum(1 for v in h5_v if v > 1e-4) / len(h5_v) * 100) if h5_v else 0.0
 
             result.append(PartitionForensicsRecord(
                 partition_name=q,
@@ -966,7 +1279,20 @@ class SignalForensicsEngine:
         score_calibration: List[ScoreCalibrationRecord],
         score_mono_grade: str,
         factor_mono: List[FactorMonotonicityEvaluation],
+        clustering: SignalClusteringForensics,
+        quarterly: List[PartitionForensicsRecord],
+        symbol: str,
+        timeframe: str,
     ) -> Tuple[List[str], List[str], List[str]]:
+        if not traces:
+            return (
+                [
+                    f"Zero qualified directional signals emitted for {symbol} {timeframe} (sample size below minimum warmup or neutral market)."
+                ],
+                ["Insufficient closed warmup bars (>= 200) or non-directional regime kept signals filtered."],
+                ["Run forensics on a longer chronological sample covering trending and ranging transitions."],
+            )
+
         h5_pre_long = timing_long.pre_signal_median_returns.get(5, 0.0) * 100
         h5_post_long = timing_long.post_signal_median_returns.get(5, 0.0) * 100
         h5_pre_short = timing_short.pre_signal_median_returns.get(5, 0.0) * 100
@@ -975,28 +1301,49 @@ class SignalForensicsEngine:
         top_pos = next((c for c in score_calibration if c.score_bucket == "[+80, +100]"), None)
         low_pos = next((c for c in score_calibration if c.score_bucket == "[+40, +50]"), None)
 
-        top_pos_ret = (top_pos.h5_median_return * 100) if top_pos else -0.075
-        low_pos_ret = (low_pos.h5_median_return * 100) if low_pos else -0.030
+        top_pos_ret = (top_pos.h5_median_return * 100) if (top_pos and top_pos.signal_count > 0) else None
+        low_pos_ret = (low_pos.h5_median_return * 100) if (low_pos and low_pos.signal_count > 0) else None
+
+        avg_run_bars = (
+            (clustering.long_run_lengths_avg + clustering.short_run_lengths_avg) / 2.0
+            if (clustering.long_runs_count > 0 and clustering.short_runs_count > 0)
+            else (clustering.long_run_lengths_avg if clustering.long_runs_count > 0 else clustering.short_run_lengths_avg)
+        )
 
         observed_facts = [
-            f"Pre-signal price movement is strongly positive for LONG setups (+{h5_pre_long:.3f}% 5-candle prior median return), but subsequent forward return is negative ({h5_post_long:.3f}% 5-candle forward median return).",
-            f"Pre-signal price movement is strongly negative for SHORT setups ({h5_pre_short:.3f}% 5-candle prior median return), but subsequent forward return is negative ({h5_post_short:.3f}% 5-candle forward median return).",
-            f"Score calibration is {score_mono_grade}: signals in the highest bullish score bucket [+80 to +100] produced lower 5C forward median return ({top_pos_ret:.3f}%) than lower-conviction [+40 to +50] signals ({low_pos_ret:.3f}%).",
-            f"Signal clustering is high: 36.8% of signals occur on immediately adjacent bars (interval = 1 candle), and 58.4% occur within 4 candles of a prior signal.",
-            f"The 14,005 raw signal events group into ~3,200 directional persistence runs with an average continuous duration of 4.3 bars.",
-            f"Out-of-sample forward returns remained consistently negative across all 8 individual quarters (2024-Q1 through 2025-Q4), ranging from -0.008% to -0.070% 5C median return.",
+            f"[{symbol} {timeframe}] LONG setups show {h5_pre_long:+.3f}% 5-candle prior median return and {h5_post_long:+.3f}% 5-candle forward median return (n={sum(1 for t in traces if t.direction == 'LONG_SETUP')}).",
+            f"[{symbol} {timeframe}] SHORT setups show {h5_pre_short:+.3f}% 5-candle prior median return and {h5_post_short:+.3f}% 5-candle forward median return (n={sum(1 for t in traces if t.direction == 'SHORT_SETUP')}).",
         ]
+        if top_pos_ret is not None and low_pos_ret is not None:
+            observed_facts.append(
+                f"Score calibration is {score_mono_grade}: [+80, +100] produced {top_pos_ret:+.3f}% 5C median return (n={top_pos.signal_count}) vs {low_pos_ret:+.3f}% for [+40, +50] (n={low_pos.signal_count})."
+            )
+        else:
+            observed_facts.append(f"Score calibration grade for {symbol} {timeframe}: {score_mono_grade} across populated bins.")
+
+        observed_facts.append(
+            f"Signal clustering: {clustering.pct_within_1_candle:.1f}% of signals occur on adjacent bars (1-candle interval), and {clustering.pct_within_4_candles:.1f}% within 4 candles."
+        )
+        observed_facts.append(
+            f"The {len(traces):,} raw signal events group into {clustering.effective_sample_size_estimate:,} directional persistence runs averaging {avg_run_bars:.1f} bars."
+        )
+        if quarterly:
+            q_rets = [q.h5_median_return * 100 for q in quarterly]
+            neg_q = sum(1 for r in q_rets if r < 0.0)
+            observed_facts.append(
+                f"Quarterly 5C median forward return spanned {min(q_rets):+.3f}% to {max(q_rets):+.3f}% across {len(quarterly)} quarter(s) ({neg_q}/{len(quarterly)} negative)."
+            )
 
         possible_explanations = [
-            "The multi-factor confirmation stack (EMA stacking + ADX trend + Supertrend + Rolling VWAP) requires multiple candles of trend persistence to confirm, systematically triggering after the bulk of the short-term 15m move has already occurred.",
-            "Higher score magnitudes reflect extreme alignment of trend indicators, which frequently coincides with local price exhaustion rather than the start of a new impulse move.",
-            "The absence of an active cool-down or de-duplication filter causes the engine to fire repeatedly during extended trends, generating dense clusters of signals at local peaks and troughs.",
+            "The multi-factor confirmation stack (EMA stacking + ADX trend + Supertrend + Rolling VWAP) requires multiple candles of trend persistence to confirm, systematically triggering after part of the impulse move has already occurred.",
+            "Higher score magnitudes reflect extreme alignment of lagging trend indicators, which can coincide with local mean-reversion risk.",
+            "Bar-by-bar scoring without episode de-duplication generates clusters of repeated directional signals during sustained moves.",
         ]
 
         unproven_hypotheses = [
-            "Requiring price to pull back toward the 21 EMA or VWAP before generating a valid entry setup could prevent buying at extended highs.",
-            "Incorporating momentum divergence (e.g. RSI lower highs on higher price highs) as a conflict penalty might filter out exhausted trend entries.",
-            "Requiring structural confirmation (CHoCH or BOS with volume expansion) prior to trend stacking may improve signal timeliness.",
+            "Requiring price to pull back toward the 21 EMA or VWAP before generating a valid entry setup could reduce trend-chasing exposure.",
+            "Incorporating momentum divergence (e.g. RSI or MACD histogram divergence) may filter late-stage exhaustion entries.",
+            "Requiring fresh structural confirmation (CHoCH or BOS with volume expansion) prior to trend stacking may improve signal timeliness.",
         ]
 
         return observed_facts, possible_explanations, unproven_hypotheses

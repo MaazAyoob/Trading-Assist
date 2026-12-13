@@ -101,5 +101,5 @@ class MarketRegimeSnapshot(BaseModel):
     evidence: List[EvidenceItem] = Field(default_factory=list)
     contradictions: List[EvidenceItem] = Field(default_factory=list)
 
-    regime_engine_version: str = Field("0.4.0")
+    regime_engine_version: str = Field("0.4.1-phase14b")
     regime_config_version: str = Field("2026-08-24-v1")

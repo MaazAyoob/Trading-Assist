@@ -70,7 +70,7 @@ class IndicatorSnapshot(BaseModel):
     timestamp: int
     is_confirmed: bool = Field(True, description="True if calculated exclusively from CLOSED historical candles")
     quality_status: QualityStatusEnum = Field(QualityStatusEnum.HEALTHY)
-    indicator_engine_version: str = Field("0.3.0")
+    indicator_engine_version: str = Field("0.3.1-phase14b")
     indicator_config_version: str = Field("2026-08-24-v1")
 
     trend: TrendIndicators

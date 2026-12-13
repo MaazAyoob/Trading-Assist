@@ -209,3 +209,78 @@ def test_regime_ranging_and_low_adx():
     assert regime.direction == DirectionEnum.RANGE
     assert regime.trend_strength == TrendStrengthEnum.NONE
     assert regime.overall_regime in [OverallRegimeEnum.RANGING, OverallRegimeEnum.LOW_VOLATILITY]
+
+
+def _make_range_candle(ts: int, close: float, half_range: float, volume: float = 100.0) -> Candle:
+    return Candle(
+        timestamp=ts,
+        open=close,
+        high=close + half_range,
+        low=close - half_range,
+        close=close,
+        volume=volume,
+        is_closed=True,
+        state=CandleStateEnum.CLOSED,
+    )
+
+
+def test_regime_falsy_zero_transition_volatility_and_insufficient_data():
+    """Verify zero-value metrics, TRANSITION reachability, ATR%-vs-ATR% percentile, and insufficient warmup."""
+    base_ts = 1700000000000
+
+    # 1. Transition regime must be reachable even when ADX is below threshold or conflicting
+    norm_candles = [_make_range_candle(base_ts + i * 60000, 50000.0, 50.0) for i in range(60)]
+    snap_zero = IndicatorSnapshot(
+        symbol="BTCUSDT",
+        timeframe="15m",
+        timestamp=norm_candles[-1].timestamp,
+        trend=TrendIndicators(adx=12.0, plus_di=10.0, minus_di=10.0, vwap=50000.0),
+        momentum=MomentumIndicators(rsi=0.0, macd_histogram=0.0),
+        volatility=VolatilityIndicators(atr=100.0),
+        volume=VolumeIndicators(volume_sma=100.0, relative_volume=0.0),
+    )
+    reg_trans = MarketRegimeEngine.classify(norm_candles, snap_zero, structure_state=StructureStateEnum.TRANSITION)
+    assert reg_trans.overall_regime == OverallRegimeEnum.TRANSITION
+    # Valid 0.0 RSI / RVOL must NOT fall back to 50.0 / 1.0
+    assert reg_trans.momentum_state == MomentumStateEnum.VERY_NEGATIVE
+    assert reg_trans.volume_state == VolumeStateEnum.LOW
+
+    # 2. High-volatility vs low-volatility ATR% percentile comparison
+    expanding_candles = [
+        _make_range_candle(base_ts + i * 60000, 50000.0, 20.0 if i < 50 else 500.0)
+        for i in range(65)
+    ]
+    snap_high_vol = snap_zero.model_copy(deep=True)
+    snap_high_vol.trend.adx = 18.0  # WEAK
+    snap_high_vol.momentum.rsi = 50.0
+    snap_high_vol.volatility.atr = 1000.0
+    snap_high_vol.volume.relative_volume = 1.0
+    reg_high = MarketRegimeEngine.classify(expanding_candles, snap_high_vol, structure_state=StructureStateEnum.RANGE)
+    assert reg_high.volatility_state == VolatilityStateEnum.EXTREME
+    assert reg_high.overall_regime == OverallRegimeEnum.HIGH_VOLATILITY
+
+    compressing_candles = [
+        _make_range_candle(base_ts + i * 60000, 50000.0, 500.0 if i < 45 else 10.0)
+        for i in range(65)
+    ]
+    snap_low_vol = snap_high_vol.model_copy(deep=True)
+    snap_low_vol.volatility.atr = 15.0
+    reg_low = MarketRegimeEngine.classify(compressing_candles, snap_low_vol, structure_state=StructureStateEnum.RANGE)
+    assert reg_low.volatility_state == VolatilityStateEnum.VERY_LOW
+    assert reg_low.overall_regime == OverallRegimeEnum.LOW_VOLATILITY
+
+    # 3. Insufficient data warmup (adx=None, < 24 candles) -> UNCERTAIN + NORMAL volatility
+    short_candles = [_make_range_candle(base_ts + i * 60000, 50000.0, 50.0) for i in range(10)]
+    snap_unwarmed = IndicatorSnapshot(
+        symbol="BTCUSDT",
+        timeframe="15m",
+        timestamp=short_candles[-1].timestamp,
+        trend=TrendIndicators(adx=None),
+        momentum=MomentumIndicators(rsi=None),
+        volatility=VolatilityIndicators(atr=None),
+        volume=VolumeIndicators(relative_volume=None),
+    )
+    reg_unwarmed = MarketRegimeEngine.classify(short_candles, snap_unwarmed, structure_state=StructureStateEnum.UNKNOWN)
+    assert reg_unwarmed.direction == DirectionEnum.UNCERTAIN
+    assert reg_unwarmed.volatility_state == VolatilityStateEnum.NORMAL
+    assert reg_unwarmed.overall_regime == OverallRegimeEnum.UNCERTAIN

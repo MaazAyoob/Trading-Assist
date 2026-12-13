@@ -27,7 +27,9 @@ class PullbackResearchFilter:
         max_distance_atr: float = 0.75,
     ) -> bool:
         close = candle.close
-        atr = indicators.volatility.atr or 1.0
+        atr = indicators.volatility.atr
+        if atr is None or np.isnan(atr) or atr <= 0.0:
+            return False
 
         if reference_indicator == "EMA_21":
             ref_val = indicators.trend.ema_21
@@ -61,6 +63,7 @@ class DivergenceResearchFilter:
         confirmed_swings: List[SwingPoint],
         indicators: IndicatorSnapshot,
         divergence_source: str = "RSI_14",
+        macd_hist_by_ts: Optional[Dict[int, float]] = None,
     ) -> bool:
         """Returns True if NO divergence exhaustion is present (i.e. signal is permitted)."""
         if len(confirmed_swings) < 2:
@@ -74,9 +77,15 @@ class DivergenceResearchFilter:
                 if c_sh.price > p_sh.price:
                     # Bearish divergence check
                     if divergence_source == "RSI_14":
-                        cur_rsi = indicators.momentum.rsi or 50.0
+                        cur_rsi = indicators.momentum.rsi if indicators.momentum.rsi is not None else 50.0
                         if cur_rsi < 60.0:  # RSI weakening on new highs
                             return False  # Suppress long on bearish divergence
+                    elif divergence_source == "MACD_HIST":
+                        cur_hist = indicators.momentum.macd_histogram
+                        if cur_hist is not None:
+                            prev_hist = macd_hist_by_ts.get(p_sh.swing_timestamp) if macd_hist_by_ts else None
+                            if (prev_hist is not None and cur_hist < prev_hist) or cur_hist <= 0.0:
+                                return False
         elif direction == SignalDirectionEnum.SHORT_SETUP:
             # Check for Bullish Exhaustion divergence (Lower Lows in price, Higher Lows in momentum)
             sls = [s for s in confirmed_swings if s.type == SwingTypeEnum.SWING_LOW]
@@ -84,9 +93,15 @@ class DivergenceResearchFilter:
                 p_sl, c_sl = sls[-2], sls[-1]
                 if c_sl.price < p_sl.price:
                     if divergence_source == "RSI_14":
-                        cur_rsi = indicators.momentum.rsi or 50.0
+                        cur_rsi = indicators.momentum.rsi if indicators.momentum.rsi is not None else 50.0
                         if cur_rsi > 40.0:  # RSI firming on lower lows
                             return False  # Suppress short on bullish divergence
+                    elif divergence_source == "MACD_HIST":
+                        cur_hist = indicators.momentum.macd_histogram
+                        if cur_hist is not None:
+                            prev_hist = macd_hist_by_ts.get(p_sl.swing_timestamp) if macd_hist_by_ts else None
+                            if (prev_hist is not None and cur_hist > prev_hist) or cur_hist >= 0.0:
+                                return False
 
         return True
 
@@ -148,7 +163,9 @@ class ExtensionResearchFilter:
         max_allowed_extension_atr: float = 1.5,
     ) -> bool:
         close = candle.close
-        atr = indicators.volatility.atr or 1.0
+        atr = indicators.volatility.atr
+        if atr is None or np.isnan(atr) or atr <= 0.0:
+            return True
 
         if extension_metric == "EMA21_DISTANCE_ATR":
             ref = indicators.trend.ema_21
@@ -186,6 +203,12 @@ class CombinedStrategyFilter:
         confirmed_swings: List[SwingPoint],
         last_structure_event_idx: Optional[int],
     ) -> bool:
+        # 0. Structural Event Timing Check (EXP_F1 first structural event parameter)
+        if self.params.get("first_structural_event"):
+            max_bars = int(self.params.get("max_bars_post_breakout", 3))
+            if not FirstStructuralEventFilter.evaluate(candle_idx, last_structure_event_idx, max_bars):
+                return False
+
         # 1. Extension Filter check
         if self.params.get("extension_cap_atr"):
             if not ExtensionResearchFilter.evaluate(

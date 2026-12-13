@@ -64,14 +64,15 @@ def test_score_attribution_conservation():
     report = SignalForensicsEngine.analyze(candles)
 
     for trace in report.score_traces_sample:
-        # Sum of weighted contributions rounded matches raw score within rounding precision (0.05)
+        # Sum of 2-decimal rounded contributions matches 1-decimal rounded raw score within theoretical bound:
+        # max(round(sum, 1)) = 0.05 + 4 * max(round(part, 2)) = 0.02 -> 0.07 total rounding bound
         reconciled_raw = (
             trace.trend_contribution
             + trace.momentum_contribution
             + trace.structure_contribution
             + trace.volume_contribution
         )
-        assert abs(trace.raw_score - reconciled_raw) < 0.05
+        assert abs(trace.raw_score - reconciled_raw) <= 0.07 + 1e-9
 
         # Net score must equal raw * modifiers +/- conflict penalty (within 1-decimal rounding tolerance)
         context_adj = trace.raw_score * trace.regime_modifier * trace.volatility_modifier
@@ -150,3 +151,65 @@ def test_forensics_anti_leakage_and_immutability():
         assert t_orig.net_score == t_mut.net_score
         assert t_orig.raw_score == t_mut.raw_score
         assert t_orig.direction == t_mut.direction
+
+
+def test_forensics_symbol_timeframe_propagation_spearman_and_small_sample():
+    """Verify multi-symbol/timeframe propagation, true Spearman rank correlation, dynamic diagnosis, and empty/short guards."""
+    import numpy as np
+
+    # 1. Exact Spearman rank correlation vs non-linear monotone data
+    x_bins = [0.0, 1.0, 2.0, 3.0]
+    y_nonlin = [0.001, 0.002, 0.050, 1.000]
+    pearson_val = float(np.corrcoef(x_bins, y_nonlin)[0, 1])
+    spearman_val = SignalForensicsEngine._spearman_corr(x_bins, y_nonlin)
+    assert pearson_val < 0.90
+    assert np.isclose(spearman_val, 1.0)
+
+    # 2. Multi-symbol / 1h timeframe propagation & no hardcoded BTCUSDT/15m narrative
+    base_ts = 1704067200000
+    rng = np.random.default_rng(7)
+    candles_1h = []
+    p = 2500.0
+    for i in range(300):
+        ts = base_ts + i * 3_600_000
+        ret = rng.normal(0.0005, 0.004)
+        o = p
+        c = o * (1.0 + ret)
+        h = max(o, c) * 1.002
+        l = min(o, c) * 0.998
+        candles_1h.append(Candle(
+            timestamp=ts, open=round(o, 2), high=round(h, 2), low=round(l, 2), close=round(c, 2),
+            volume=500.0, close_time=ts + 3_599_999, is_closed=True, state=CandleStateEnum.CLOSED,
+        ))
+        p = c
+
+    eth_report = SignalForensicsEngine.analyze(candles_1h, symbol="ETHUSDT", timeframe="1h")
+    assert eth_report.symbol == "ETHUSDT"
+    assert eth_report.timeframe == "1h"
+    assert eth_report.run_id.startswith("forensics_ETHUSDT_1h_")
+    assert eth_report.dataset_id.startswith("ETHUSDT_1h_")
+    if eth_report.score_traces_sample:
+        assert eth_report.score_traces_sample[0].signal_id.startswith("ETHUSDT_1h_")
+    facts_joined = " ".join(eth_report.observed_facts)
+    assert "14,005" not in facts_joined
+    assert "36.8%" not in facts_joined
+    assert "ETHUSDT 1h" in facts_joined
+
+    # 3. Structural event attribution on real dataset must capture non-trivial BOS/CHoCH categories
+    from pathlib import Path
+    import json
+    raw = json.loads(Path("backend/data/processed/BTCUSDT_15m_1787132700000_1787582699999_d02351a2.json").read_text(encoding="utf-8"))
+    real_candles = [Candle(**c) for c in (raw["candles"] if isinstance(raw, dict) else raw)]
+    real_rep = SignalForensicsEngine.analyze(real_candles, symbol="BTCUSDT", timeframe="15m")
+    non_empty_struct_cats = [s.event_category for s in real_rep.structure_forensics if s.signal_count > 0]
+    assert any(cat != "NO_RECENT_EVENT" for cat in non_empty_struct_cats)
+
+    # 4. Empty & insufficient history (< 200 bars) guards
+    empty_rep = SignalForensicsEngine.analyze([], symbol="SOLUSDT", timeframe="5m")
+    assert empty_rep.symbol == "SOLUSDT"
+    assert empty_rep.timeframe == "5m"
+    assert empty_rep.total_signals == 0
+
+    short_rep = SignalForensicsEngine.analyze(candles_1h[:50], symbol="ETHUSDT", timeframe="1h")
+    assert short_rep.total_signals == 0
+    assert len(short_rep.observed_facts) > 0

@@ -106,50 +106,76 @@ def compute_adx(
     plus_di = np.full(n, np.nan, dtype=np.float64)
     minus_di = np.full(n, np.nan, dtype=np.float64)
 
-    if n < (period * 2):
+    if period <= 0 or n < (period * 2):
         return adx, plus_di, minus_di
 
-    # Compute True Range and Directional Movements
-    tr = np.zeros(n, dtype=np.float64)
-    plus_dm = np.zeros(n, dtype=np.float64)
-    minus_dm = np.zeros(n, dtype=np.float64)
+    # Compute True Range and Directional Movements for bar-to-bar transitions (indices 1..n-1).
+    # Bar 0 has no prior high/low/close so including tr[0] with +DM[0]=0/-DM[0]=0 dilutes initial +DI/-DI.
+    tr = np.full(n, np.nan, dtype=np.float64)
+    plus_dm = np.full(n, np.nan, dtype=np.float64)
+    minus_dm = np.full(n, np.nan, dtype=np.float64)
 
-    tr[0] = highs[0] - lows[0]
     for i in range(1, n):
-        hl = highs[i] - lows[i]
-        h_pc = abs(highs[i] - closes[i - 1])
-        l_pc = abs(lows[i] - closes[i - 1])
+        h_curr, l_curr, c_curr = highs[i], lows[i], closes[i]
+        h_prev, l_prev, c_prev = highs[i - 1], lows[i - 1], closes[i - 1]
+        if not (
+            np.isfinite(h_curr)
+            and np.isfinite(l_curr)
+            and np.isfinite(c_curr)
+            and np.isfinite(h_prev)
+            and np.isfinite(l_prev)
+            and np.isfinite(c_prev)
+        ):
+            continue
+
+        hl = h_curr - l_curr
+        h_pc = abs(h_curr - c_prev)
+        l_pc = abs(l_curr - c_prev)
         tr[i] = max(hl, h_pc, l_pc)
 
-        up_move = highs[i] - highs[i - 1]
-        down_move = lows[i - 1] - lows[i]
+        up_move = h_curr - h_prev
+        down_move = l_prev - l_curr
 
         if up_move > down_move and up_move > 0:
             plus_dm[i] = up_move
-        if down_move > up_move and down_move > 0:
+            minus_dm[i] = 0.0
+        elif down_move > up_move and down_move > 0:
+            plus_dm[i] = 0.0
             minus_dm[i] = down_move
+        else:
+            plus_dm[i] = 0.0
+            minus_dm[i] = 0.0
 
-    # Smooth TR, +DM, -DM using Wilder RMA
-    tr_smooth = compute_wilder_rma(tr, period)
-    plus_dm_smooth = compute_wilder_rma(plus_dm, period)
-    minus_dm_smooth = compute_wilder_rma(minus_dm, period)
+    # Smooth bar-to-bar TR, +DM, -DM directly via Wilder RMA (len = n - 1)
+    tr_smooth = compute_wilder_rma(tr[1:], period)
+    plus_dm_smooth = compute_wilder_rma(plus_dm[1:], period)
+    minus_dm_smooth = compute_wilder_rma(minus_dm[1:], period)
 
     dx = np.full(n, np.nan, dtype=np.float64)
 
-    for i in range(period - 1, n):
-        if tr_smooth[i] > 0:
-            plus_di[i] = (plus_dm_smooth[i] / tr_smooth[i]) * 100.0
-            minus_di[i] = (minus_dm_smooth[i] / tr_smooth[i]) * 100.0
-            di_sum = plus_di[i] + minus_di[i]
-            if di_sum > 0:
-                dx[i] = (abs(plus_di[i] - minus_di[i]) / di_sum) * 100.0
+    for i in range(period, n):
+        j = i - 1
+        tr_s = tr_smooth[j]
+        pdm_s = plus_dm_smooth[j]
+        mdm_s = minus_dm_smooth[j]
 
-    # ADX is Wilder RMA of DX (requires another 'period' bars)
-    valid_dx_start = period - 1
-    if n - valid_dx_start >= period:
-        dx_subset = dx[valid_dx_start:]
-        adx_subset = compute_wilder_rma(dx_subset, period)
-        adx[valid_dx_start:] = adx_subset
+        if not (np.isfinite(tr_s) and np.isfinite(pdm_s) and np.isfinite(mdm_s)):
+            continue
+
+        if tr_s > 0.0:
+            plus_di[i] = (pdm_s / tr_s) * 100.0
+            minus_di[i] = (mdm_s / tr_s) * 100.0
+            di_sum = plus_di[i] + minus_di[i]
+            dx[i] = (abs(plus_di[i] - minus_di[i]) / di_sum) * 100.0 if di_sum > 0.0 else 0.0
+        else:
+            # Zero-range / flat market yields deterministic 0.0 directional movement (never NaN)
+            plus_di[i] = 0.0
+            minus_di[i] = 0.0
+            dx[i] = 0.0
+
+    # ADX is Wilder RMA of valid DX starting at bar `period` -> first valid at index `2 * period - 1`
+    if n - period >= period:
+        adx[period:] = compute_wilder_rma(dx[period:], period)
 
     return adx, plus_di, minus_di
 

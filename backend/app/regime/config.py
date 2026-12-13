@@ -8,7 +8,7 @@ class RegimeConfig(BaseModel):
     All thresholds for trend, momentum, volatility, volume, and structure are configurable.
     """
 
-    regime_engine_version: str = Field("0.4.0", description="Semantic version of regime engine")
+    regime_engine_version: str = Field("0.4.1-phase14b", description="Semantic version of regime engine")
     regime_config_version: str = Field("2026-08-24-v1", description="Configuration schema revision")
 
     # ADX Trend Strength Thresholds

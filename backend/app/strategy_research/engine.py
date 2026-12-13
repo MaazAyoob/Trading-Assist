@@ -7,7 +7,7 @@ import time
 from typing import List, Dict, Optional, Tuple, Any
 import numpy as np
 
-from app.data.schema import Candle, MarketDataQuality, QualityStatusEnum
+from app.data.schema import Candle, CandleStateEnum, MarketDataQuality, QualityStatusEnum
 from app.indicators.engine import IndicatorEngine
 from app.indicators.trend import compute_ema, compute_rolling_vwap, compute_adx, compute_supertrend
 from app.indicators.momentum import compute_rsi, compute_macd, compute_stoch_rsi, compute_roc
@@ -18,7 +18,15 @@ from app.indicators.base import (
     VolatilityIndicators, VolumeIndicators
 )
 from app.structure.config import default_structure_config
-from app.structure.models import SwingTypeEnum, SwingPoint, MarketStructureSnapshot, ZoneStatusEnum
+from app.structure.models import (
+    SwingTypeEnum,
+    SwingPoint,
+    StructureEvent,
+    StructureEventTypeEnum,
+    BreakQualityEnum,
+    MarketStructureSnapshot,
+    ZoneStatusEnum,
+)
 from app.structure.levels import cluster_support_resistance_zones
 from app.regime.engine import MarketRegimeEngine
 from app.signals.models import SignalDirectionEnum, SignalStatusEnum
@@ -56,12 +64,17 @@ class StrategyResearchEngine:
     """
 
     @classmethod
-    def run_all_experiments(cls, candles: List[Candle]) -> Dict[str, ExperimentEvaluation]:
+    def run_all_experiments(
+        cls,
+        candles: List[Candle],
+        symbol: Optional[str] = None,
+        timeframe: Optional[str] = None,
+    ) -> Dict[str, ExperimentEvaluation]:
         logger.info(f"StrategyResearchEngine: Running full research battery on {len(candles)} candles...")
         results: Dict[str, ExperimentEvaluation] = {}
 
         # 1. Precompute Indicator & Market Structure Data causally
-        traces_baseline, traces_by_exp = cls._execute_causal_pass(candles)
+        traces_baseline, traces_by_exp = cls._execute_causal_pass(candles, symbol=symbol, timeframe=timeframe)
 
         # 2. Evaluate Baseline across partitions
         n_total = len(candles)
@@ -133,7 +146,7 @@ class StrategyResearchEngine:
                 description=exp_def["description"],
                 hypothesis=exp_def["hypothesis"],
                 parameters=exp_def["parameters"],
-                engine_version="0.8.0-research",
+                engine_version="0.8.1-research",
                 dataset_hash=DatasetManager.compute_dataset_hash(candles),
                 created_timestamp=int(time.time() * 1000),
                 status=status_full,
@@ -169,7 +182,7 @@ class StrategyResearchEngine:
             description=f_def["description"],
             hypothesis=f_def["hypothesis"],
             parameters=f_def["parameters"],
-            engine_version="0.8.0-research",
+            engine_version="0.8.1-research",
             dataset_hash=DatasetManager.compute_dataset_hash(candles),
             created_timestamp=int(time.time() * 1000),
             status=f_status,
@@ -188,13 +201,25 @@ class StrategyResearchEngine:
 
     @classmethod
     def _execute_causal_pass(
-        cls, candles: List[Candle]
+        cls,
+        candles: List[Candle],
+        symbol: Optional[str] = None,
+        timeframe: Optional[str] = None,
     ) -> Tuple[List[ScoreTraceRecord], Dict[str, List[ScoreTraceRecord]]]:
         """
         Executes an $O(N)$ single-pass causal evaluation generating baseline traces
         and filtering candidate experiment streams simultaneously.
         """
+        candles = [c for c in candles if c.is_closed or c.state == CandleStateEnum.CLOSED]
         n = len(candles)
+        if n == 0:
+            return [], {exp_id: [] for exp_id in EXPERIMENT_DEFINITIONS}
+
+        raw_symbol = symbol or getattr(candles[0], "symbol", None) or "BTCUSDT"
+        raw_timeframe = timeframe or getattr(candles[0], "timeframe", None) or "15m"
+        symbol = str(raw_symbol).upper()
+        timeframe = str(raw_timeframe)
+
         timestamps, highs, lows, closes, volumes = IndicatorEngine._extract_arrays(candles)
         atr_arr = compute_atr(highs, lows, closes, 14)
 
@@ -215,6 +240,12 @@ class StrategyResearchEngine:
         rvol_arr = compute_relative_volume(volumes, 20)
         obv_arr = compute_obv(closes, volumes)
 
+        macd_hist_by_ts: Dict[int, float] = {
+            int(timestamps[idx]): float(macd_hist_arr[idx])
+            for idx in range(n)
+            if np.isfinite(macd_hist_arr[idx])
+        }
+
         cfg_struct = default_structure_config
         VOL_LOOKBACK = 50
         left, right = cfg_struct.SWING_LEFT, cfg_struct.SWING_RIGHT
@@ -228,10 +259,9 @@ class StrategyResearchEngine:
         for i in range(n):
             j = i - right
             if j >= left:
-                c_atr_j = float(atr_arr[j]) if not np.isnan(atr_arr[j]) else 1.0
-                tol = cfg_struct.EQUAL_TOLERANCE_ATR * c_atr_j
+                c_atr_j = float(atr_arr[j]) if not np.isnan(atr_arr[j]) else 0.0
                 if (all(highs[j - k] <= highs[j] for k in range(1, left + 1)) and
-                        all(highs[j + k] <= highs[j] + tol for k in range(1, right + 1))):
+                        all(highs[j + k] < highs[j] for k in range(1, right + 1))):
                     sp = SwingPoint(
                         id=f"SH_{int(timestamps[j])}", type=SwingTypeEnum.SWING_HIGH,
                         price=float(highs[j]), swing_timestamp=int(timestamps[j]),
@@ -242,7 +272,7 @@ class StrategyResearchEngine:
                     acc_swings.append(sp)
                     confirmed_shs.append(sp)
                 if (all(lows[j - k] >= lows[j] for k in range(1, left + 1)) and
-                        all(lows[j + k] >= lows[j] - tol for k in range(1, right + 1))):
+                        all(lows[j + k] > lows[j] for k in range(1, right + 1))):
                     sp = SwingPoint(
                         id=f"SL_{int(timestamps[j])}", type=SwingTypeEnum.SWING_LOW,
                         price=float(lows[j]), swing_timestamp=int(timestamps[j]),
@@ -259,21 +289,89 @@ class StrategyResearchEngine:
         traces_baseline: List[ScoreTraceRecord] = []
         traces_by_exp: Dict[str, List[ScoreTraceRecord]] = {exp_id: [] for exp_id in EXPERIMENT_DEFINITIONS}
 
-        # Initialize candidate filter objects
+        # Initialize candidate filter objects & causal structural event state
         episode_filter_d1 = EpisodeCooldownFilter()
         combined_filter_f1 = CombinedStrategyFilter(EXPERIMENT_DEFINITIONS["EXP_F1_COMBINED_CANDIDATE"]["parameters"])
 
         horizons = [1, 3, 5, 10, 20]
-        last_struct_event_idx = None
+        last_struct_event_idx: Optional[int] = None
+        last_struct_event_label: str = "NO_RECENT_EVENT"
+        broken_bos_ids: set[str] = set()
+        recent_bos_events: List[StructureEvent] = []
 
-        for i in range(200 - 1, n):
+        for i in range(n):
             ts_i = int(timestamps[i])
-            cur_atr = float(atr_arr[i]) if not np.isnan(atr_arr[i]) else 1.0
-            vsma = float(vol_sma_arr[i]) if not np.isnan(vol_sma_arr[i]) and vol_sma_arr[i] > 0 else float(volumes[i] or 1.0)
+            cur_atr = float(atr_arr[i]) if not np.isnan(atr_arr[i]) else 0.0
             close = float(closes[i])
 
+            # Track confirmed causal BOS events across ALL bars so last_struct_event_idx is live
+            n_sh_cur = sh_snap[i]
+            n_sl_cur = sl_snap[i]
+            avail_shs = [s for s in confirmed_shs[:n_sh_cur] if s.id not in broken_bos_ids]
+            avail_sls = [s for s in confirmed_sls[:n_sl_cur] if s.id not in broken_bos_ids]
+
+            if avail_shs:
+                latest_sh = avail_shs[-1]
+                if close > latest_sh.price:
+                    broken_bos_ids.add(latest_sh.id)
+                    for s in avail_shs:
+                        if s.price <= latest_sh.price:
+                            broken_bos_ids.add(s.id)
+                    last_struct_event_idx = i
+                    last_struct_event_label = StructureEventTypeEnum.BULLISH_BOS.value
+                    recent_bos_events.append(
+                        StructureEvent(
+                            event_id=f"BOS_BULL_{latest_sh.id}_{ts_i}",
+                            event_type=StructureEventTypeEnum.BULLISH_BOS,
+                            broken_swing_id=latest_sh.id,
+                            broken_level=latest_sh.price,
+                            break_timestamp=ts_i,
+                            confirmation_timestamp=int(candles[i].close_time or ts_i),
+                            close_price=close,
+                            break_distance=float(close - latest_sh.price),
+                            atr_normalized_distance=float((close - latest_sh.price) / cur_atr) if cur_atr > 0 else 0.0,
+                            volume_ratio=float(rvol_arr[i]) if np.isfinite(rvol_arr[i]) else 1.0,
+                            candle_body_ratio=float(abs(close - candles[i].open) / max(1e-8, highs[i] - lows[i])),
+                            break_quality=BreakQualityEnum.NORMAL_BREAK,
+                            is_confirmed=True,
+                        )
+                    )
+
+            if avail_sls:
+                latest_sl = avail_sls[-1]
+                if close < latest_sl.price:
+                    broken_bos_ids.add(latest_sl.id)
+                    for s in avail_sls:
+                        if s.price >= latest_sl.price:
+                            broken_bos_ids.add(s.id)
+                    last_struct_event_idx = i
+                    last_struct_event_label = StructureEventTypeEnum.BEARISH_BOS.value
+                    recent_bos_events.append(
+                        StructureEvent(
+                            event_id=f"BOS_BEAR_{latest_sl.id}_{ts_i}",
+                            event_type=StructureEventTypeEnum.BEARISH_BOS,
+                            broken_swing_id=latest_sl.id,
+                            broken_level=latest_sl.price,
+                            break_timestamp=ts_i,
+                            confirmation_timestamp=int(candles[i].close_time or ts_i),
+                            close_price=close,
+                            break_distance=float(latest_sl.price - close),
+                            atr_normalized_distance=float((latest_sl.price - close) / cur_atr) if cur_atr > 0 else 0.0,
+                            volume_ratio=float(rvol_arr[i]) if np.isfinite(rvol_arr[i]) else 1.0,
+                            candle_body_ratio=float(abs(close - candles[i].open) / max(1e-8, highs[i] - lows[i])),
+                            break_quality=BreakQualityEnum.NORMAL_BREAK,
+                            is_confirmed=True,
+                        )
+                    )
+
+            if i < 200 - 1:
+                continue
+
+            vsma = float(vol_sma_arr[i]) if not np.isnan(vol_sma_arr[i]) and vol_sma_arr[i] > 0 else float(volumes[i] or 1.0)
+            cur_atr_safe = cur_atr if cur_atr > 0 else 1.0
+
             indicators = IndicatorSnapshot(
-                symbol="BTCUSDT", timeframe="15m",
+                symbol=symbol, timeframe=timeframe,
                 timestamp=int(candles[i].close_time if candles[i].close_time else ts_i),
                 is_confirmed=True,
                 trend=TrendIndicators(
@@ -320,27 +418,27 @@ class StrategyResearchEngine:
                 direction = "UNKNOWN"
 
             recent_swings = acc_swings[max(0, num_sw - 50):num_sw]
-            sup_zones, res_zones = cluster_support_resistance_zones([candles[i]], recent_swings, cur_atr, cfg_struct)
+            sup_zones, res_zones = cluster_support_resistance_zones([candles[i]], recent_swings, cur_atr_safe, cfg_struct)
 
             structure = MarketStructureSnapshot(
-                symbol="BTCUSDT", timeframe="15m", timestamp=ts_i,
+                symbol=symbol, timeframe=timeframe, timestamp=ts_i,
                 is_confirmed=True, structure_direction=direction,
                 active_structural_high=active_sh, active_structural_low=active_sl,
                 confirmed_swings=recent_swings, developing_swings=[],
-                bos_events=[], choch_events=[],
+                bos_events=recent_bos_events[-10:], choch_events=[],
                 support_zones=sup_zones, resistance_zones=res_zones,
                 structure_engine_version=cfg_struct.structure_engine_version,
                 structure_config_version=cfg_struct.structure_config_version,
             )
 
-            regime_start = max(0, i - VOL_LOOKBACK + 1)
+            regime_start = max(0, i - (VOL_LOOKBACK + 14) + 1)
             regime = MarketRegimeEngine.classify(
                 candles=candles[regime_start:i + 1], indicators=indicators,
                 structure_state=structure.structure_direction, is_confirmed=True,
             )
 
             quality = MarketDataQuality(
-                symbol="BTCUSDT", timeframe="15m",
+                symbol=symbol, timeframe=timeframe,
                 status=QualityStatusEnum.HEALTHY, latest_timestamp=ts_i,
                 candle_count=i + 1, duplicate_count=0, gap_count=0, invalid_count=0,
                 stale=False, validation_messages=[],
@@ -354,11 +452,48 @@ class StrategyResearchEngine:
             if sig.direction in [SignalDirectionEnum.LONG_SETUP, SignalDirectionEnum.SHORT_SETUP] and sig.status == SignalStatusEnum.VALID:
                 is_long = (sig.direction == SignalDirectionEnum.LONG_SETUP)
 
-                pre_ret = {h: round(float((close - closes[i - h]) / closes[i - h]), 6) if i - h >= 0 else 0.0 for h in horizons}
-                post_ret = {h: round(float(((closes[i + h] - close) / close) if is_long else ((close - closes[i + h]) / close)), 6) if i + h < n else 0.0 for h in horizons}
+                pre_ret = {
+                    h: round(float((close - closes[i - h]) / closes[i - h]), 6)
+                    for h in horizons
+                    if i - h >= 0 and closes[i - h] > 0
+                }
+                post_ret: Dict[int, float] = {}
+                post_mfe: Dict[int, float] = {}
+                post_mae: Dict[int, float] = {}
+                if close > 0:
+                    for h in horizons:
+                        if i + h < n:
+                            ret_val = ((closes[i + h] - close) / close) if is_long else ((close - closes[i + h]) / close)
+                            post_ret[h] = round(float(ret_val), 6)
+                            win_hi = float(np.max(highs[i + 1 : i + h + 1]))
+                            win_lo = float(np.min(lows[i + 1 : i + h + 1]))
+                            if is_long:
+                                mfe_val = max(0.0, (win_hi - close) / close)
+                                mae_val = min(0.0, (win_lo - close) / close)
+                            else:
+                                mfe_val = max(0.0, (close - win_lo) / close)
+                                mae_val = min(0.0, (close - win_hi) / close)
+                            post_mfe[h] = round(float(mfe_val), 6)
+                            post_mae[h] = round(float(mae_val), 6)
+
+                nearest_res_dist = (
+                    round(float((res_zones[0].price_low - close) / cur_atr), 4)
+                    if res_zones and cur_atr > 0
+                    else None
+                )
+                nearest_sup_dist = (
+                    round(float((close - sup_zones[0].price_high) / cur_atr), 4)
+                    if sup_zones and cur_atr > 0
+                    else None
+                )
+                event_label = (
+                    last_struct_event_label
+                    if last_struct_event_idx is not None and (i - last_struct_event_idx) <= 5
+                    else "NO_RECENT_EVENT"
+                )
 
                 trace = ScoreTraceRecord(
-                    signal_id=f"BTCUSDT_15m_{ts_i}_{sig.direction.value}",
+                    signal_id=f"{symbol}_{timeframe}_{ts_i}_{sig.direction.value}",
                     candle_index=i,
                     timestamp=ts_i,
                     close_price=close,
@@ -382,12 +517,14 @@ class StrategyResearchEngine:
                     net_score=sig.score,
                     pre_returns=pre_ret,
                     post_returns=post_ret,
+                    post_mfe=post_mfe,
+                    post_mae=post_mae,
                     regime_at_signal=regime.overall_regime.value if hasattr(regime.overall_regime, "value") else str(regime.overall_regime),
                     structure_at_signal=structure.structure_direction,
                     volatility_at_signal=regime.volatility_state.value if hasattr(regime.volatility_state, "value") else str(regime.volatility_state),
-                    nearest_res_distance_atr=None,
-                    nearest_sup_distance_atr=None,
-                    recent_structural_event="NO_RECENT_EVENT",
+                    nearest_res_distance_atr=nearest_res_dist,
+                    nearest_sup_distance_atr=nearest_sup_dist,
+                    recent_structural_event=event_label,
                     conflicts_present=[c.conflict_id for c in sig.conflicts],
                 )
 
@@ -406,7 +543,9 @@ class StrategyResearchEngine:
                     traces_by_exp["EXP_B1_DIVERGENCE_RSI"].append(trace)
 
                 # Experiment B2: MACD Histogram Divergence check
-                if DivergenceResearchFilter.evaluate(sig.direction, recent_swings, indicators, "MACD_HIST"):
+                if DivergenceResearchFilter.evaluate(
+                    sig.direction, recent_swings, indicators, "MACD_HIST", macd_hist_by_ts=macd_hist_by_ts
+                ):
                     traces_by_exp["EXP_B2_DIVERGENCE_MACD"].append(trace)
 
                 # Experiment C1: First Structural Event

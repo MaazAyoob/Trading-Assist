@@ -34,12 +34,22 @@ class MarketStructureEngine:
         config: Optional[StructureConfig] = None,
     ) -> MarketStructureSnapshot:
         cfg = config or default_structure_config
-        n = len(candles)
+        symbol_fallback = (
+            candles[0].symbol
+            if candles and hasattr(candles[0], "symbol") and candles[0].symbol
+            else (indicators.symbol if indicators else "BTCUSDT")
+        )
+        timeframe = indicators.timeframe if indicators else "15m"
 
-        if not candles:
+        calc_candles = (
+            [c for c in candles if c.is_closed or c.state == CandleStateEnum.CLOSED]
+            if is_confirmed
+            else list(candles)
+        )
+        if not calc_candles:
             return MarketStructureSnapshot(
-                symbol="BTCUSDT",
-                timeframe="15m",
+                symbol=symbol_fallback.upper(),
+                timeframe=timeframe,
                 timestamp=0,
                 is_confirmed=is_confirmed,
                 structure_direction="UNKNOWN",
@@ -47,30 +57,35 @@ class MarketStructureEngine:
                 structure_config_version=cfg.structure_config_version,
             )
 
-        symbol = candles[0].symbol if hasattr(candles[0], "symbol") and candles[0].symbol else (indicators.symbol if indicators else "BTCUSDT")
-        timeframe = indicators.timeframe if indicators else "15m"
-        latest_ts = candles[-1].timestamp
+        symbol = calc_candles[0].symbol if hasattr(calc_candles[0], "symbol") and calc_candles[0].symbol else symbol_fallback
+        latest_ts = calc_candles[-1].timestamp
 
         # Extract NumPy arrays
-        highs = np.array([c.high for c in candles], dtype=np.float64)
-        lows = np.array([c.low for c in candles], dtype=np.float64)
-        closes = np.array([c.close for c in candles], dtype=np.float64)
-        volumes = np.array([c.volume for c in candles], dtype=np.float64)
+        highs = np.array([c.high for c in calc_candles], dtype=np.float64)
+        lows = np.array([c.low for c in calc_candles], dtype=np.float64)
+        closes = np.array([c.close for c in calc_candles], dtype=np.float64)
+        volumes = np.array([c.volume for c in calc_candles], dtype=np.float64)
 
         atr_arr = compute_atr(highs, lows, closes, period=14)
         vol_sma_arr = compute_volume_sma(volumes, period=20)
-        latest_atr = float(atr_arr[-1]) if len(atr_arr) > 0 and not np.isnan(atr_arr[-1]) else 100.0
+        if len(atr_arr) > 0 and np.isfinite(atr_arr[-1]):
+            latest_atr = float(atr_arr[-1])
+        elif indicators and indicators.volatility.atr is not None:
+            latest_atr = float(indicators.volatility.atr)
+        else:
+            ranges = highs - lows
+            latest_atr = float(np.mean(ranges)) if len(ranges) > 0 and np.all(np.isfinite(ranges)) else 0.0
 
         # 1. Detect Swings (Confirmed vs Developing)
-        confirmed_swings, developing_swings = detect_swings(candles, atr_arr, cfg)
+        confirmed_swings, developing_swings = detect_swings(calc_candles, atr_arr, cfg)
 
         # 2. Detect BOS & CHoCH
-        bos_events = detect_bos(candles, confirmed_swings, atr_arr, volumes, vol_sma_arr, cfg)
-        choch_events = detect_choch(candles, confirmed_swings, atr_arr, volumes, vol_sma_arr, cfg)
+        bos_events = detect_bos(calc_candles, confirmed_swings, atr_arr, volumes, vol_sma_arr, cfg)
+        choch_events = detect_choch(calc_candles, confirmed_swings, atr_arr, volumes, vol_sma_arr, cfg)
 
         # 3. Cluster Support & Resistance Zones
         support_zones, resistance_zones = cluster_support_resistance_zones(
-            candles, confirmed_swings, latest_atr, cfg
+            calc_candles, confirmed_swings, latest_atr, cfg
         )
 
         # 4. Determine Structural Direction (BULLISH, BEARISH, RANGE, TRANSITION, UNKNOWN)

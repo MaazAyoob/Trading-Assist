@@ -30,7 +30,7 @@ def cluster_support_resistance_zones(
     if not confirmed_swings:
         return support_zones, resistance_zones
 
-    atr_thresh = max(1.0, latest_atr * cfg.SR_CLUSTER_ATR_MULTIPLIER)
+    atr_thresh = max(1e-8, latest_atr * cfg.SR_CLUSTER_ATR_MULTIPLIER)
     latest_close = candles[-1].close if candles else 0.0
 
     # 1. Cluster Swing Highs -> Resistance Zones
@@ -142,5 +142,9 @@ def cluster_support_resistance_zones(
                 last_touch_timestamp=int(last_touch_ts),
             )
         )
+
+    # Order resistance ascending (lowest/nearest first) and support descending (highest/nearest first)
+    resistance_zones.sort(key=lambda z: z.price_center)
+    support_zones.sort(key=lambda z: z.price_center, reverse=True)
 
     return support_zones, resistance_zones

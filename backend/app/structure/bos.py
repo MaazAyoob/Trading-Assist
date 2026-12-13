@@ -92,6 +92,10 @@ def detect_bos(
                     )
                 )
                 broken_swing_ids.add(latest_sh.id)
+                # Retire any prior lower swing highs already bypassed by this break so they cannot cascade on the next bar
+                for s in recent_swing_highs:
+                    if s.price <= latest_sh.price:
+                        broken_swing_ids.add(s.id)
 
         # 2. Check Bearish BOS (Close < active Swing Low)
         recent_swing_lows = [s for s in available_swings if s.type == SwingTypeEnum.SWING_LOW]
@@ -127,5 +131,9 @@ def detect_bos(
                     )
                 )
                 broken_swing_ids.add(latest_sl.id)
+                # Retire any prior higher swing lows already bypassed by this break so they cannot cascade on the next bar
+                for s in recent_swing_lows:
+                    if s.price >= latest_sl.price:
+                        broken_swing_ids.add(s.id)
 
     return bos_events

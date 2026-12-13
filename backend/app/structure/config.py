@@ -6,7 +6,7 @@ class StructureConfig(BaseModel):
     Centralized, versioned configuration for the Market Structure Engine.
     """
 
-    structure_engine_version: str = Field("0.4.0", description="Semantic version of structure engine")
+    structure_engine_version: str = Field("0.4.1-phase14b", description="Semantic version of structure engine")
     structure_config_version: str = Field("2026-08-24-v1", description="Structure configuration schema revision")
 
     # Pivot Swing Window Parameters

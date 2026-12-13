@@ -19,25 +19,25 @@ def compute_rsi(closes: np.ndarray, period: int = 14) -> np.ndarray:
         return rsi
 
     deltas = np.diff(closes)
-    gains = np.where(deltas > 0, deltas, 0.0)
-    losses = np.where(deltas < 0, -deltas, 0.0)
+    finite_deltas = np.isfinite(deltas)
+    gains = np.where(finite_deltas, np.where(deltas > 0, deltas, 0.0), np.nan)
+    losses = np.where(finite_deltas, np.where(deltas < 0, -deltas, 0.0), np.nan)
 
-    # Pad with 0 for index alignment with closes
-    gains_padded = np.insert(gains, 0, 0.0)
-    losses_padded = np.insert(losses, 0, 0.0)
-
-    avg_gain = compute_wilder_rma(gains_padded, period)
-    avg_loss = compute_wilder_rma(losses_padded, period)
+    # Wilder RMA directly on the (n - 1) bar-to-bar changes without a synthetic leading zero
+    avg_gain = compute_wilder_rma(gains, period)
+    avg_loss = compute_wilder_rma(losses, period)
 
     for i in range(period, n):
-        ag = avg_gain[i]
-        al = avg_loss[i]
+        ag = avg_gain[i - 1]
+        al = avg_loss[i - 1]
 
-        if np.isnan(ag) or np.isnan(al):
+        if not (np.isfinite(ag) and np.isfinite(al)):
             continue
 
-        if al == 0.0:
-            rsi[i] = 100.0 if ag > 0 else 50.0
+        if ag == 0.0 and al == 0.0:
+            rsi[i] = 50.0
+        elif al == 0.0:
+            rsi[i] = 100.0
         elif ag == 0.0:
             rsi[i] = 0.0
         else:

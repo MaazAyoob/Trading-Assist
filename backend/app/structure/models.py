@@ -106,5 +106,5 @@ class MarketStructureSnapshot(BaseModel):
     support_zones: List[SupportResistanceZone] = Field(default_factory=list)
     resistance_zones: List[SupportResistanceZone] = Field(default_factory=list)
 
-    structure_engine_version: str = Field("0.4.0")
+    structure_engine_version: str = Field("0.4.1-phase14b")
     structure_config_version: str = Field("2026-08-24-v1")

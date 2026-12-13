@@ -38,10 +38,13 @@ class ScoreTraceRecord(BaseModel):
     conflict_penalty: float
     net_score: float
 
-    # Pre-signal returns (% change over preceding H bars)
+    # Pre-signal returns (% change over preceding H bars; incomplete horizons omitted)
     pre_returns: Dict[int, float] = Field(default_factory=dict)
-    # Post-signal returns (% forward analytical return over H bars)
+    # Post-signal returns (% forward analytical return over H bars; incomplete horizons omitted)
     post_returns: Dict[int, float] = Field(default_factory=dict)
+    # Forward intra-horizon high/low excursions (% relative to close_price; incomplete horizons omitted)
+    post_mfe: Dict[int, float] = Field(default_factory=dict)
+    post_mae: Dict[int, float] = Field(default_factory=dict)
 
     # Context at signal time
     regime_at_signal: str = "UNKNOWN"

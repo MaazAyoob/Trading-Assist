@@ -8,7 +8,7 @@ class IndicatorConfig(BaseModel):
     Parameters are never hardcoded inside calculation routines.
     """
 
-    indicator_engine_version: str = Field("0.3.0", description="Semantic version of indicator engine")
+    indicator_engine_version: str = Field("0.3.1-phase14b", description="Semantic version of indicator engine")
     indicator_config_version: str = Field("2026-08-24-v1", description="Configuration schema revision")
 
     # Trend Indicator Parameters
